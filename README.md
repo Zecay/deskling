@@ -4,6 +4,8 @@
 
 <p align="center"><b>Basically Clawd, living on your Windows desktop.</b><br>Unofficial fan project, not made by or affiliated with Anthropic.</p>
 
+<p align="center"><a href="https://zecay.dev/download/deskling/"><b>Download for Windows</b></a> · More projects: <a href="https://zecay.dev">zecay.dev</a></p>
+
 Deskling puts Clawd and up to 199 friends on your screen. They walk on your taskbar and windows, pile up, play tag, draw on your screen and get thrown around. Everything is customizable, and Claude Code can control them.
 
 <!-- Add a GIF demo here: ![Deskling](docs/demo.gif) -->
