@@ -18,6 +18,8 @@ const LOOK_FOR: Duration = Duration::from_secs(4);
 /// The first answer waits for the whole model to load from disk, which can take minutes.
 const ANSWER_FOR: Duration = Duration::from_secs(240);
 const POLL: Duration = Duration::from_millis(150);     // how quickly a cancelled answer lets go
+/// Model apps unload a model after about five quiet minutes.
+const STILL_LOADED: Duration = Duration::from_secs(240);
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_TOKENS: u32 = 700;
 const MAX_MODELS: usize = 60;
@@ -206,6 +208,16 @@ fn trick(words: &str) -> Option<Trick> {
     })
 }
 
+/// The trick in a plain request like "do a backflip" or "please draw me a star". Small models sometimes miss
+/// those, so the buddy makes sure. Anything less direct, like "why do people dance?", is left to the model.
+fn asked_for(text: &str, name: &str) -> Option<Trick> {
+    const LEAD_IN: [&str; 33] = ["please", "pls", "can", "could", "would", "will", "you", "u", "now", "hey", "hi", "ok", "okay", "and", "then", "do", "a", "an", "the", "some",
+        "me", "us", "it", "make", "draw", "set", "off", "go", "let's", "lets", "give", "show", "to"];
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase);
+    let first = words.into_iter().find(|w| !LEAD_IN.contains(&w.as_str()) && *w != name.to_lowercase())?;
+    trick(&first)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reply { pub text: String, pub trick: Option<Trick> }
 
@@ -276,6 +288,7 @@ pub fn read_reply(raw: &str, name: &str) -> Reply {
         if who.is_empty() { continue; }
         if let Some(tail) = line.get(..who.len()).filter(|h| h.eq_ignore_ascii_case(who)).and_then(|_| line[who.len()..].strip_prefix(':')) { line = tail.trim_start().to_string(); }
     }
+    if line.starts_with('[') && line.ends_with(']') && line.matches('[').count() == 1 { line = line[1..line.len() - 1].trim().to_string(); }      // the whole answer as one long tag
     if line.len() > 2 && line.starts_with('"') && line.ends_with('"') && line.matches('"').count() == 2 { line = line[1..line.len() - 1].to_string(); }
     if line.chars().count() > MAX_REPLY {
         let cut: String = line.chars().take(MAX_REPLY - 1).collect();
@@ -296,9 +309,9 @@ fn persona(name: &str, style: &str, model: &str) -> String {
     let style = if style.trim().is_empty() { "You are warm, playful and a little cheeky.".to_string() } else { format!("Your personality: {}.", style.trim().trim_end_matches('.')) };
     format!("{who} living on the user's Windows desktop. You walk on their taskbar and windows. {style}\n\
         You talk in a small speech bubble, so answer in one or two short sentences, in the same language the user writes in. Plain text only: no lists, no markdown, no emoji.\n\
-        If they ask a real question, answer it correctly. If you don't know, say so.\n\
+        You are small but very clever, and you know as much as any good assistant. When they ask a question, always start with the correct answer. Never say you're just a pet.\n\
         You can do one trick by starting your answer with its tag. The tags are: {tricks}. If they ask for one of these, use its tag. Otherwise use a tag only when it fits. [come] walks to their mouse pointer. The tag really does the trick, so don't describe it and never draw with letters. Always add a few words after the tag.\n\
-        Examples: \"dance for me\" gets \"[dance] Watch this!\", \"draw a heart\" gets \"[heart] Here you go!\", \"what's 2+2?\" gets \"That's 4.\"\n\
+        Examples: \"dance for me\" gets \"[dance] Watch this!\", \"draw a heart\" gets \"[heart] Here you go!\", \"come here\" gets \"[come] On my way!\". A question gets its answer, without a tag.\n\
         You can't see the screen, open apps or change anything on the PC. If asked what you run on, it's the model {model}.")
 }
 
@@ -309,7 +322,7 @@ fn error_text(body: &[u8]) -> String {
 }
 
 fn ask_model(at: &Endpoint, model: &str, messages: &[Value], stop: &AtomicBool) -> Result<String, Trouble> {
-    let mut body = json!({"model": model, "messages": messages, "stream": false, "max_tokens": MAX_TOKENS, "temperature": 0.8});
+    let mut body = json!({"model": model, "messages": messages, "stream": false, "max_tokens": MAX_TOKENS, "temperature": 0.5});
     // Small talk needs no long thinking. Some models can't turn it off, and some apps don't know the option at all.
     let mut r = Response { status: 0, body: Vec::new() };
     for effort in ["none", "low", ""] {
@@ -357,6 +370,7 @@ fn answer(q: &Question, mut servers: Vec<Server>, tell: &Sender<News>, stop: &At
             Err(e) => return Err(e),
             Ok(raw) => {
                 let mut reply = read_reply(&raw, &q.name);
+                if let Some(t) = asked_for(&q.text, &q.name) { reply.trick = Some(t); }
                 if reply.text.is_empty() {
                     if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
                     reply.text = "♪".into();
@@ -377,14 +391,14 @@ pub struct Ai {
     pub looked: Option<Instant>,
     pub version: u32,             // goes up when the page about it should be redrawn
     ticket: u64,
-    asking: u32,
+    used: Option<Instant>,        // when the model was last put to work
     stop: Option<Arc<AtomicBool>>,
 }
 
 impl Ai {
     pub fn new() -> Self {
         let (tell, news) = channel();
-        Ai { tell, news, servers: Vec::new(), looking: false, looked: None, version: 0, ticket: 0, asking: 0, stop: None }
+        Ai { tell, news, servers: Vec::new(), looking: false, looked: None, version: 0, ticket: 0, used: None, stop: None }
     }
 
     pub fn look(&mut self, address: &str) {
@@ -398,7 +412,7 @@ impl Ai {
     pub fn ask(&mut self, q: Question) {
         self.cancel();
         self.ticket += 1;
-        self.asking = q.buddy;
+        self.used = Some(Instant::now());
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
         let (tell, servers, ticket) = (self.tell.clone(), self.servers.clone(), self.ticket);
@@ -409,18 +423,32 @@ impl Ai {
         });
     }
 
+    /// Gets the model loading while the user is still typing, so the first answer comes sooner. Never for online models.
+    pub fn warm_up(&mut self, name: &str, style: &str, address: &str, model: &str) {
+        if self.busy() || (!self.servers.is_empty() && self.used.is_some_and(|t| t.elapsed() < STILL_LOADED)) { return; }
+        self.used = Some(Instant::now());
+        let (tell, known, address, model) = (self.tell.clone(), self.servers.clone(), address.to_string(), model.to_string());
+        let (name, style) = (name.to_string(), style.to_string());
+        std::thread::spawn(move || {
+            let servers = if known.is_empty() { look(&address) } else { known };
+            let _ = tell.send(News::Found(servers.clone()));
+            let Some((server, model)) = choose(&servers, &model).filter(|(_, m)| !runs_online(m)) else { return };
+            let body = json!({"model": model, "stream": false, "max_tokens": 1, "messages": [{"role": "system", "content": persona(&name, &style, model)}, {"role": "user", "content": "hi"}]});
+            let _ = http(&server.at, "/chat/completions", Some(&body.to_string()), ANSWER_FOR, &AtomicBool::new(false));
+        });
+    }
+
     pub fn cancel(&mut self) {
         if let Some(s) = self.stop.take() { s.store(true, Ordering::Relaxed); }
     }
 
     pub fn busy(&self) -> bool { self.stop.is_some() }
 
-    /// Which buddy is still waiting for an answer.
-
     /// The address changed, so what was found before no longer counts.
     pub fn forget(&mut self) {
         self.servers.clear();
         self.looked = None;
+        self.used = None;
         self.version += 1;
     }
 
@@ -508,6 +536,7 @@ mod tests {
         assert_eq!(r("That was *really* good").text, "That was really good");
         assert_eq!(r("Hi! *does a backflip*"), Reply { text: "Hi!".into(), trick: Some(Trick::Act("backflip")) });
         assert_eq!(r("# Title\n* one\n- two").text, "Title one two");
+        assert_eq!(r("[waving my paws around, I launch into a flawless backflip]").text, "waving my paws around, I launch into a flawless backflip");
         assert_eq!(r("dancing is fun").trick, None, "only tags are orders");
         assert_eq!(trick("dancing"), Some(Trick::Act("dance")));
         let long = r(&"word ".repeat(400)).text;
@@ -517,6 +546,31 @@ mod tests {
         assert_eq!((r("Hmm :/").text, r("a/b\nc|d").text), ("Hmm :/".into(), "a/b c|d".into()));
         for raw in ["[dance] Sure!", "[heart] Here you go!", "Just words."] { assert_eq!(r(raw).tagged(), raw); }
         assert_eq!(r("🦀 héllo [").text, "🦀 héllo [");
+    }
+
+    #[test]
+    fn plain_requests_always_get_their_trick() {
+        let t = |text: &str| asked_for(text, "Bean").and_then(|t| TRICKS.iter().find(|k| k.1 == t)).map(|k| k.0);
+        for (text, want) in [("do a backflip", "backflip"), ("Dance!", "dance"), ("Bean, please draw me a star", "star"), ("set off some fireworks", "fireworks"), ("make it snow", "snow"),
+                             ("come here please", "come"), ("can you spin?", "spin"), ("ok now go to sleep", "sleep")] {
+            assert_eq!(t(text), Some(want), "{text}");
+        }
+        for text in ["why do people dance?", "don't jump", "what is a star?", "are you angry?", "tell me about snow", "", "?!"] { assert_eq!(t(text), None, "{text}"); }
+    }
+
+    #[test]
+    fn warming_up_loads_the_model_once_and_never_an_online_one() {
+        let (at, rx) = pretend(vec![ok(&said("x")), ok(&said("x"))]);
+        let mut ai = Ai::new();
+        ai.servers = vec![Server { name: "Test".into(), at, models: vec!["big-cloud".into(), "m".into()] }];
+        ai.warm_up("Bean", "", "", "big-cloud");
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "an online model costs money and needs no loading");
+        ai.used = None;
+        ai.warm_up("Bean", "", "", "");
+        ai.warm_up("Bean", "", "", "");
+        let sent = rx.recv_timeout(Duration::from_secs(5)).unwrap().1;
+        assert_eq!((sent["model"].as_str(), sent["max_tokens"].as_i64()), (Some("m"), Some(1)));
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "once is enough");
     }
 
     #[test]

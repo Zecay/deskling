@@ -858,7 +858,8 @@ impl App {
             if x < l as f64 || x > r as f64 { let _ = self.crew.brains[i].command("leap", &json!({"x": (l + r) / 2, "y": floor}), &self.crew.world); }
         }
         self.attend(id);
-        if self.ai.servers.is_empty() { self.ai.look(&self.settings.ai_address); }
+        let s = &self.settings;
+        self.ai.warm_up(&settings::clean_name(&self.crew.brains[i].name), &s.ai_style, &s.ai_address, &s.ai_model);
     }
 
     /// This buddy stands still and listens for a while. Everyone else goes back to their own business.
