@@ -35,6 +35,8 @@ To build an `.exe` to share, run `./scripts/build-release.ps1`. It keeps your PC
 | `settings.rs` | Saved choices, validated on load |
 | `scene.rs`, `gpu.rs`, `shaders.hlsl` | Drawing |
 | `app.rs` | Main loop, mouse, tray and hotkeys |
+| `ai.rs` | Talks to a model app on this PC, and turns its answer into words and one trick |
+| `bar.rs` | The talk bar window |
 | `mcp.rs`, `ipc.rs` | Claude Code connection |
 
 ## Pull requests
@@ -42,4 +44,4 @@ To build an `.exe` to share, run `./scripts/build-release.ps1`. It keeps your PC
 - Keep each pull request to one change.
 - Run `cargo test`, and add a test when you change behavior.
 - With 200 buddies, the bench should stay at 60 fps.
-- Don't add telemetry or network calls.
+- Don't add telemetry or network calls. AI chat may only connect to this PC (`Endpoint::parse` in `ai.rs`).

@@ -146,7 +146,7 @@ impl Crew {
 
     fn socialise(&mut self) {
         let mut free: Vec<usize> = (0..self.brains.len())
-            .filter(|&i| matches!(self.brains[i].mode, Mode::Idle | Mode::Sit) && self.brains[i].chatty).collect();
+            .filter(|&i| matches!(self.brains[i].mode, Mode::Idle | Mode::Sit) && self.brains[i].chatty && !self.brains[i].listening).collect();
         free.sort_by(|&a, &b| self.brains[a].x.total_cmp(&self.brains[b].x));
         let mut pairs = Vec::new();
         'outer: for (n, &i) in free.iter().enumerate() {
@@ -233,7 +233,7 @@ impl Crew {
         for i in 0..self.brains.len() {
             if climbs >= MAX_CLIMBS { break; }
             let b = &self.brains[i];
-            if b.jam < JAM_CLIMB || b.on_ceiling() || !matches!(b.mode, Mode::Idle | Mode::Walk | Mode::Sit) { continue; }
+            if b.jam < JAM_CLIMB || b.listening || b.on_ceiling() || !matches!(b.mode, Mode::Idle | Mode::Walk | Mode::Sit) { continue; }
             let head = -(b.id as i64 + 1);
             if self.world.riders.contains_key(&head) || claimed.contains(&head) { continue; }  // someone is on him or landing on him
             let mut best: Option<Platform> = None;

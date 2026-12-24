@@ -320,6 +320,7 @@ pub struct Brain {
     pub notes: Vec<Note>,
     pub jam: f64,
     pub voiced: u64,            // the last bubble read aloud
+    pub listening: bool,        // someone is typing to him, so he stays put
     nap_until: f64,             // a nap he chose himself ends on its own
     pub deep: bool,             // put to bed on purpose: only a poke, grab or new order wakes him
     speech: Arc<Speech>,
@@ -358,7 +359,7 @@ impl Brain {
             tag_ready: 0.0, next_leap: 0.0, looking: false, pen: None, pen_queue: Vec::new(), pen_tip: None, pen_off: 10.0,
             charred_until: 0.0, burn_cool: 0.0, typing_until: 0.0, key_heat: 0.0, next_type_quip: 0.0, next_chat: 0.0,
             chatty: true, later: Vec::new(), last_input: 0.0, last_cmd: 0.0, bubble_text: String::new(), bubble_until: 0.0,
-            bubble_id: 0, bubble_mine: false, pending: None, events: Vec::new(), notes: Vec::new(), jam: 0.0,
+            bubble_id: 0, bubble_mine: false, listening: false, pending: None, events: Vec::new(), notes: Vec::new(), jam: 0.0,
             voiced: 0, nap_until: 0.0, deep: false, speech: Arc::default(), slid: 0.0, glide: 0.0,
         }
     }
@@ -1329,6 +1330,7 @@ impl Brain {
             self.walk_to(g, w);
             return;
         }
+        if self.listening { self.set_idle(Some(1.0)); return; }
         // Sleepier than normal: they doze off on their own, even while you're using the PC.
         if self.tune.naps && self.rng.f() < (self.tune.sleepy - 1.0).max(0.0) * 0.04 {
             self.deep = true;
@@ -1380,7 +1382,7 @@ impl Brain {
         }
         if self.mode == Mode::Idle { self.idle_extras(w); }
         let after = SLEEP_AFTER / self.tune.sleepy.max(0.1);
-        let quiet = self.tune.naps && self.now - self.last_input > after && self.now - self.last_cmd > after;
+        let quiet = self.tune.naps && !self.listening && self.now - self.last_input > after && self.now - self.last_cmd > after;
         if matches!(self.mode, Mode::Idle | Mode::Sit) && quiet {
             self.mode = Mode::Sleep;
             self.sub = "";
@@ -1410,7 +1412,7 @@ impl Brain {
         let near = (cx - self.x).abs() < 120.0 * u && self.y - 200.0 * u < cy && cy < self.y + 20.0 * u;
         self.looking = near && cy < self.y - HEIGHT * u;
         if near && (cx - self.x).abs() > 4.0 * u { self.facing = if cx > self.x { 1 } else { -1 }; }
-        if self.chatty && self.now >= self.next_chat {
+        if self.chatty && !self.listening && self.now >= self.next_chat {
             self.next_chat = self.now + self.rng.range(120.0, 300.0) / self.tune.chatter.max(0.1);
             let said = w.speech.mode != SPEECH_BUILT_IN && !w.speech.phrases.is_empty() && self.rng.f() < 0.6;
             if said {
@@ -1507,6 +1509,25 @@ impl Brain {
         self.bubble_mine = false;
         if let Some(a) = action { self.act(a)?; }
         Ok("said".into())
+    }
+
+    /// Says what the model came up with. Longer than a normal line, so it stays long enough to read.
+    pub fn answer(&mut self, text: &str) {
+        self.touch();
+        self.bubble_text = text.to_string();
+        self.bubble_until = self.now + clamp(4.0 + text.chars().count() as f64 * 0.075, 6.0, 60.0);
+        self.bubble_id += 1;
+        self.bubble_mine = false;
+    }
+
+    /// Stops what he's doing and turns to whoever is about to talk to him.
+    pub fn listen(&mut self) {
+        self.touch();
+        self.listening = true;
+        self.goal = None;
+        self.chase_until = 0.0;
+        self.chase_who = None;
+        if matches!(self.mode, Mode::Walk | Mode::Chase | Mode::Sit) { self.set_idle(Some(1.0)); }
     }
 
     fn walk_cmd(&mut self, args: &Value, w: &World) -> Result<String, String> {

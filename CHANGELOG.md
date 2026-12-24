@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0 (not released yet)
+
+- Talk to your buddies: they answer in a speech bubble, using a free AI model that runs on your own PC with Ollama or LM Studio. Off by default, in **Studio > AI chat**.
+- A small talk bar opens at the top of the screen. Drag it to any corner, or the top or bottom centre, and it stays there next time. Open it with **Ctrl+Alt+Shift+T**, or right-click a buddy and choose **Play > Talk**.
+- Speak instead of typing with the microphone button or **Ctrl+Alt+Shift+V**. It uses Windows' own voice typing, and a pause sends your message.
+- Ask a buddy to dance, do a backflip, draw a heart, start fireworks or come over, and they do it.
+- Describe your buddies' personality in your own words. Each one remembers your conversation until Deskling closes.
+
 ## 0.11.0 (2026-12-24)
 
 - Nametags: right-click a buddy and choose **Crew > Name**, or use the new Crew page in Studio. One switch hides them all. **Summon** moved to the menu's Play section to make room.

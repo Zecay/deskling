@@ -1,6 +1,6 @@
 [package]
 name = "deskling"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Basically Clawd on your Windows desktop. Unofficial fan project, not affiliated with Anthropic."
 license = "MIT"

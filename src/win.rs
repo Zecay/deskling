@@ -73,7 +73,7 @@ pub fn last_input() -> (u32, f64) {
 
 /// A fullscreen game, video or presentation is running, so the buddies should get out of the way.
 /// (QUNS_BUSY isn't used: our own screen-sized topmost overlay would count as that.)
-pub fn busy_fullscreen(own: [isize; 4]) -> bool {
+pub fn busy_fullscreen(own: [isize; 5]) -> bool {
     unsafe {
         if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE) { return true; }
         let hwnd = GetForegroundWindow();
@@ -145,7 +145,7 @@ pub fn covered_at(hwnd: HWND, x: i32, y: i32) -> bool {
 
 pub struct Edge { pub hwnd: isize, pub left: i32, pub top: i32, pub right: i32, pub taskbar: bool }
 
-struct Search { own: [isize; 4], min_top: i32, max_bottom: i32, found: Vec<Edge> }
+struct Search { own: [isize; 5], min_top: i32, max_bottom: i32, found: Vec<Edge> }
 
 unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
     let s = &mut *(lparam.0 as *mut Search);
@@ -164,7 +164,7 @@ unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::Win32::F
 }
 
 /// Top edges a buddy can stand on, for taskbars and app windows.
-pub fn window_edges(own: [isize; 4], min_top: i32, max_bottom: i32) -> Vec<Edge> {
+pub fn window_edges(own: [isize; 5], min_top: i32, max_bottom: i32) -> Vec<Edge> {
     let mut search = Search { own, min_top, max_bottom, found: Vec::new() };
     unsafe { let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize)); }
     search.found
@@ -284,6 +284,22 @@ pub fn repair_startup() {
     if starts_with_windows() && !std::path::Path::new(command_path(&command)).exists() { set_start_with_windows(true); }
 }
 
+/// Starts or stops Windows' own voice typing, the same as pressing Win+H.
+pub fn voice_typing() {
+    let key = |k: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    unsafe { SendInput(&[key(VK_LWIN, false), key(VK_H, false), key(VK_H, true), key(VK_LWIN, true)], size_of::<INPUT>() as i32); }
+}
+
+/// Held keys would turn Win+H into a different shortcut.
+pub fn modifiers_down() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0 })
+}
+
+/// Opens a page in the user's browser, after they clicked a button for it.
+pub fn open_page(url: &str) {
+    unsafe { ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), None, None, SW_SHOWNORMAL); }
+}
+
 /// A plain Windows message box, for problems when there's no console to print to.
 pub fn alert(text: &str) {
     use windows::core::HSTRING;
@@ -291,7 +307,7 @@ pub fn alert(text: &str) {
 }
 
 /// Ctrl+Alt+Shift, because plain Ctrl+Alt is AltGr on many keyboards and would eat typed letters.
-pub const HOTKEYS: [(i32, u32); 6] = [(6, b'R' as u32), (1, b'B' as u32), (2, b'H' as u32), (3, b'S' as u32), (4, b'C' as u32), (5, b'G' as u32)];
+pub const HOTKEYS: [(i32, u32); 8] = [(7, b'T' as u32), (8, b'V' as u32), (6, b'R' as u32), (1, b'B' as u32), (2, b'H' as u32), (3, b'S' as u32), (4, b'C' as u32), (5, b'G' as u32)];
 
 pub fn add_hotkeys(hwnd: HWND) {
     for (id, key) in HOTKEYS {

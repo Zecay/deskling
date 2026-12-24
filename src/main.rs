@@ -6,7 +6,9 @@
 //!     deskling --bench 10,50,100,200   measure, then exit
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod ai;
 mod app;
+mod bar;
 mod brain;
 mod crowd;
 mod gpu;

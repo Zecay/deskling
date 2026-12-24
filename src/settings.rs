@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::bar;
 use crate::brain::{Speech, Tune, LINE_KEYS};
 use crate::crowd::MAX_BUDDIES;
 use crate::menu::{MenuLook, THEMES};
@@ -16,6 +17,7 @@ pub const TRAILS: [&str; 3] = ["None", "Sparkles", "Hearts"];
 pub const MAX_PHRASES: usize = 30;
 pub const MAX_LINE: usize = 80;
 pub const MAX_NAME: usize = 20;
+pub const MAX_STYLE: usize = 200;
 pub const DEFAULT_SIZE: f64 = 9.0;
 pub const SPEECH_MODES: [&str; 3] = ["Mix both", "Only my lines", "Built-in"];
 
@@ -70,13 +72,21 @@ pub struct Settings {
     pub unleashed: bool,
     pub custom_hat: String,
     pub custom_glasses: String,
+    /// Talking to a model app on this PC.
+    pub ai: bool,
+    pub ai_model: String,
+    pub ai_style: String,
+    pub ai_address: String,
+    /// Which corner or edge the talk bar sits at.
+    pub ai_spot: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { nametags: true, keep_crew: true, crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
-                   unleashed: false, custom_hat: String::new(), custom_glasses: String::new() }
+                   unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
+                   ai: false, ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_spot: bar::DEFAULT_SPOT }
     }
 }
 
@@ -191,6 +201,13 @@ pub fn load(path: &Path) -> Settings {
             out.crew.push(Member { name: clean_name(m.get("name").and_then(Value::as_str).unwrap_or("")), tint: tint.into(), size });
         }
     }
+    if let Some(v) = saved.get("ai") {
+        flag(v, "on", &mut out.ai);
+        pick(v, "spot", bar::SPOTS, &mut out.ai_spot);
+        for (key, slot) in [("model", &mut out.ai_model), ("style", &mut out.ai_style), ("address", &mut out.ai_address)] {
+            if let Some(t) = v.get(key).and_then(Value::as_str) { *slot = t.chars().filter(|c| !c.is_control()).take(MAX_STYLE).collect::<String>().trim().to_string(); }
+        }
+    }
     pick(&saved, "speech_mode", SPEECH_MODES.len(), &mut out.speech_mode);
     if let Some(v) = saved.get("lines") {
         for (slot, (key, _)) in out.lines.iter_mut().zip(LINE_KEYS) {
@@ -257,6 +274,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
         "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
+        "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "spot": s.ai_spot},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
                  "hat_lift": k.hat_lift, "glasses_size": k.glasses_size, "glasses_lift": k.glasses_lift},
@@ -300,6 +318,11 @@ mod tests {
         s.skin = Skin { custom: true, color: 0x112233, color2: 0x445566, pattern: 2, hat: 3, glasses: 1, trail: 2, glow: true, glow_power: 1.5, hat_lift: 2.0, ..Skin::default() };
         s.custom_hat = "cap.png".into();
         s.nametags = false;
+        s.ai = true;
+        s.ai_spot = 5;
+        s.ai_model = "llama3.2:3b".into();
+        s.ai_style = "a grumpy pirate".into();
+        s.ai_address = "localhost:1234".into();
         s.crew = vec![Member { name: "Bean".into(), tint: "teal".into(), size: 7.0 }, Member { name: String::new(), tint: "red".into(), size: 3.0 }];
         s.tune.naps = false;
         s.tune.friction = -0.5;

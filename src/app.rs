@@ -1,6 +1,6 @@
 //! Main loop: commands from Claude, the surfaces around the buddies, the mouse, the menu and the frame clock.
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ai::{self, Ai, Message, Question, Reply, Trick};
+use crate::bar::{self, Bar, Look};
 use crate::brain::{Brain, Event, Kind, Mode, Platform, Rng, Tune, HEIGHT};
 use crate::crowd::{Crew, Frame, MAX_BUDDIES, UNLEASHED_BUDDIES};
 use crate::gpu::{Driver, Gpu};
@@ -34,6 +36,7 @@ const MAX_STEPS: u32 = 5;
 const PLATFORM_EVERY: f64 = 1.0;
 const KEYS_EVERY: f64 = 0.05;
 const MIN_SCALE: f64 = 1.0;
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const DOODLES: [&str; 6] = [
     "color #FF4D6D width 5 repeat 36 [fd 140 rt 170]",
     "color #4D9DFF width 3 repeat 60 [fd :i*3 rt 89]",
@@ -134,7 +137,9 @@ extern "system" fn grab_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
-unsafe fn make_windows(b: (i32, i32, i32, i32), ui: f64) -> windows::core::Result<(HWND, HWND, HWND, HWND)> {
+struct Windows { overlay: HWND, grab: HWND, menu: HWND, select: HWND }
+
+unsafe fn make_windows(b: (i32, i32, i32, i32), ui: f64) -> windows::core::Result<Windows> {
     let module = GetModuleHandleW(None)?;
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: module.into(), lpszClassName: w!("DesklingOverlay"), ..Default::default() });
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(grab_proc), hInstance: module.into(), lpszClassName: w!("DesklingGrab"),
@@ -162,7 +167,7 @@ unsafe fn make_windows(b: (i32, i32, i32, i32), ui: f64) -> windows::core::Resul
     TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
     win::add_tray(overlay);
     win::add_hotkeys(overlay);
-    Ok((overlay, grab, menu, select))
+    Ok(Windows { overlay, grab, menu, select })
 }
 
 /// How long to keep trying to get the graphics back. Driver updates can take a while.
@@ -211,6 +216,13 @@ struct App {
     wheel: Option<Wheel>,
     studio: Option<Studio>,
     voice: Option<Voice>,
+    ai: Ai,
+    bar: Option<Bar>,
+    draft: String,               // what was typed when the talk bar was closed
+    attention: f64,              // until when the buddy being talked to stands still
+    speak_soon: bool,            // start voice typing as soon as the keyboard is free
+    before_bar: HWND,
+    talks: HashMap<u32, Vec<Message>>,
     save_at: Option<Instant>,
     autostart: bool,             // what Windows' startup list says
     remember_crew: bool,         // off for benches and one-off test runs
@@ -401,7 +413,7 @@ impl App {
             self.platforms = vec![Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }];
             return;
         };
-        let own = [screen.overlay.0 as isize, screen.grab.0 as isize, screen.menu.0 as isize, screen.select.0 as isize];
+        let own = [screen.overlay.0 as isize, screen.grab.0 as isize, screen.menu.0 as isize, screen.select.0 as isize, self.bar.as_ref().map_or(0, |b| b.hwnd().0 as isize)];
         let floors: Vec<(f64, f64, f64)> = win::floors().into_iter().map(|f| ((f.0 as f64).max(l), (f.1 as f64).min(r), f.2 as f64)).collect();
         let mut list: Vec<Platform> = floors.iter().enumerate().map(|(i, f)| Platform { key: i as i64, x1: f.0, x2: f.1, y: f.2, kind: Kind::Floor }).collect();
         if list.is_empty() { list.push(Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }); }
@@ -416,6 +428,7 @@ impl App {
         }
         self.platforms = list;
         if let Some(st) = &self.studio { st.raise(); }   // only while it's the active window
+        if let Some(b) = &self.bar { b.raise(); }
         for b in &mut self.crew.brains {
             if let Some(p) = b.plat {
                 if matches!(p.kind, Kind::Window | Kind::Taskbar) {
@@ -493,7 +506,7 @@ impl App {
             }
         } else {
             let moved = (cursor.0 - self.last_cursor.0).abs();
-            let on_studio = self.studio.as_ref().is_some_and(|st| st.covers(cursor.0 as i32, cursor.1 as i32));
+            let on_studio = self.studio.as_ref().is_some_and(|st| st.covers(cursor.0 as i32, cursor.1 as i32)) || self.bar.as_ref().is_some_and(|b| b.covers(cursor.0 as i32, cursor.1 as i32));
             let over = if on_studio { None } else { self.crew.brains.iter().position(|o| (cursor.0 - o.x).abs() < 8.0 * o.unit && o.y - 10.0 * o.unit < cursor.1 && cursor.1 < o.y) };
             self.pet_rub = self.pet_rub * 0.96 + if over.is_some() { moved } else { 0.0 };
             if let Some(i) = over {
@@ -509,7 +522,7 @@ impl App {
     fn place_grab(&mut self) {
         let (cx, cy) = self.last_cursor;
         // Studio and the taskbar always win: a giant buddy must never block the way to turn him off.
-        let reserved = self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
+        let reserved = self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
             || self.platforms.iter().filter(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2).map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) < cy
                 && self.platforms.iter().any(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2);
         let above = self.studio.as_ref().filter(|st| st.is_on_top()).map_or(HWND_TOPMOST, Studio::hwnd);
@@ -803,10 +816,184 @@ impl App {
                 self.open_studio(studio::CREW);
                 if let Some(st) = &mut self.studio { st.edit_name(id); }
             }
+            Action::Talk => self.open_bar(id),
             Action::Select => self.start_select(),
             Action::HideAll => self.set_user_hidden(true),
             Action::Quit => self.running = false,
             _ => {}
+        }
+    }
+
+    // ---- talking to a buddy -----------------------------------------------------------
+
+    /// Points the talk bar at this buddy. Until AI chat is on, it leads to the page that explains it.
+    fn open_bar(&mut self, id: u32) {
+        if !self.settings.ai { self.open_studio(studio::AI); return; }
+        self.shut_menu(false);
+        self.end_select(false);
+        let Some(i) = self.index_of(id) else { return };
+        let Some(s) = &self.screen else { return };
+        let front = unsafe { GetForegroundWindow() };
+        if front != s.menu && front != s.select && self.bar.as_ref().map_or(true, |b| b.hwnd() != front) { self.before_bar = front; }
+        // Turning to someone else means the first one doesn't need to answer anymore.
+        if let Some(old) = self.bar.as_mut().filter(|b| b.buddy != id).and_then(|b| b.waiting.take().map(|_| b.buddy)) {
+            self.ai.cancel();
+            if let Some(o) = self.index_of(old) { let _ = self.crew.brains[o].act("idle"); }
+        }
+        match &mut self.bar {
+            Some(b) => b.buddy = id,
+            None => {
+                let c = win::cursor();
+                match Bar::new(self.ui, id, self.settings.ai_spot, win::work_area_at(c.0, c.1), &std::mem::take(&mut self.draft)) {
+                    Ok(b) => self.bar = Some(b),
+                    Err(e) => { win::alert(&format!("Could not open the talk bar: {e}")); return; }
+                }
+            }
+        }
+        if let Some(b) = &self.bar {
+            b.focus();
+            // On another monitor you'd miss the answer, so he comes over.
+            let (l, _, r, floor) = b.area();
+            let x = self.crew.brains[i].x;
+            if x < l as f64 || x > r as f64 { let _ = self.crew.brains[i].command("leap", &json!({"x": (l + r) / 2, "y": floor}), &self.crew.world); }
+        }
+        self.attend(id);
+        if self.ai.servers.is_empty() { self.ai.look(&self.settings.ai_address); }
+    }
+
+    /// This buddy stands still and listens for a while. Everyone else goes back to their own business.
+    fn attend(&mut self, id: u32) {
+        self.attention = self.now + 15.0;
+        for b in &mut self.crew.brains {
+            if b.id != id { b.listening = false; } else if !b.listening { b.listen(); }
+        }
+    }
+
+    fn close_bar(&mut self, give_focus_back: bool) {
+        let Some(b) = self.bar.take() else { return };
+        self.draft = b.text();
+        let ours = unsafe { GetForegroundWindow() } == b.hwnd();
+        self.speak_soon = false;
+        for b in &mut self.crew.brains { b.listening = false; }
+        drop(b);
+        if give_focus_back && ours && !self.before_bar.0.is_null() { unsafe { let _ = SetForegroundWindow(self.before_bar); } }
+    }
+
+    fn send_message(&mut self) {
+        let Some(b) = &mut self.bar else { return };
+        if b.waiting.is_some() { return; }
+        let text = b.text().trim().to_string();
+        if text.is_empty() { return; }
+        b.set_text("");
+        b.waiting = Some(Instant::now());
+        let buddy = b.buddy;
+        let Some(i) = self.index_of(buddy) else { return };
+        self.attend(buddy);
+        let s = &self.settings;
+        let history = self.talks.get(&buddy).cloned().unwrap_or_default();
+        self.ai.ask(Question { buddy, name: settings::clean_name(&self.crew.brains[i].name), style: s.ai_style.clone(), address: s.ai_address.clone(), model: s.ai_model.clone(), history, text });
+        let _ = self.crew.brains[i].act("think");
+    }
+
+    fn bar_step(&mut self) {
+        while let Some((buddy, asked, result)) = self.ai.poll() { self.hear(buddy, asked, result); }
+        let cursor = win::cursor();
+        let Some(b) = &mut self.bar else { return };
+        let id = b.buddy;
+        for input in b.inputs() {
+            let Some(b) = &mut self.bar else { return };
+            match input {
+                bar::Input::Send => self.send_message(),
+                bar::Input::Mic => {
+                    b.voice = !b.voice;
+                    b.focus();
+                    self.speak_soon = true;
+                }
+                bar::Input::Press => b.pick_up(cursor),
+                bar::Input::Release => if let Some(spot) = b.drop_it(win::work_area_at) {
+                    b.focus();
+                    if spot != self.settings.ai_spot {
+                        self.settings.ai_spot = spot;
+                        self.save_at = Some(Instant::now());
+                    }
+                },
+                bar::Input::Changed | bar::Input::Focus(true) => self.attend(id),
+                bar::Input::Focus(false) => {}
+                bar::Input::Escape if b.waiting.take().is_some() => {
+                    self.ai.cancel();
+                    if let Some(i) = self.index_of(id) { let _ = self.crew.brains[i].act("idle"); }
+                }
+                bar::Input::Escape | bar::Input::Close => { self.close_bar(true); return; }
+            }
+        }
+        if self.index_of(id).is_none() {      // he was removed: someone else can listen
+            self.ai.cancel();
+            match self.crew.brains.first().map(|b| b.id) {
+                Some(next) => { if let Some(b) = &mut self.bar { b.waiting = None; b.buddy = next; } self.attend(next); }
+                None => self.close_bar(true),
+            }
+            return;
+        }
+        // Win+H only reaches the text box once it has the keyboard and the shortcut keys are up.
+        if self.speak_soon && !win::modifiers_down() && self.bar.as_ref().is_some_and(|b| b.focused) {
+            self.speak_soon = false;
+            win::voice_typing();
+        }
+        if self.bar.as_ref().is_some_and(Bar::paused) { self.send_message(); }
+        let (now, attention) = (self.now, self.attention);
+        let i = self.index_of(id).unwrap_or(0);
+        let skin = self.settings.skin;
+        let buddy = &mut self.crew.brains[i];
+        let Some(b) = &mut self.bar else { return };
+        if b.waiting.is_some() && buddy.mode == Mode::Idle { let _ = buddy.act("think"); }
+        buddy.listening = b.waiting.is_some() || now < attention;
+        let name = settings::clean_name(&buddy.name);
+        let who = if name.is_empty() { "your buddy" } else { &name };
+        let model = ai::choose(&self.ai.servers, &self.settings.ai_model).map_or("", |m| m.1);
+        let c = sprites::tint_rgb(&buddy.tint);
+        let part = |v: f32| (v * 255.0).round() as u32;
+        let footer = match b.waiting.map(|t| t.elapsed().as_secs()) {
+            Some(s) if s >= 8 => "Waking the model up, this can take a minute. Esc to stop".to_string(),
+            Some(_) => "Thinking... Esc to stop".to_string(),
+            None if b.voice => "Listening. Pause to send".to_string(),
+            None => [if name.is_empty() { None } else { Some(name.as_str()) }, (!model.is_empty()).then_some(model), Some("Enter to send, Esc to close")].into_iter().flatten().collect::<Vec<_>>().join("  \u{b7}  "),
+        };
+        b.show(Look { hint: format!("Say something to {who}"), footer, face: if skin.custom { skin.color } else { part(c[0]) << 16 | part(c[1]) << 8 | part(c[2]) }, live: b.voice && b.waiting.is_none() });
+        b.step(cursor);
+    }
+
+    /// The model answered: say it, remember it, and do the trick if there was one.
+    fn hear(&mut self, buddy: u32, asked: String, result: Result<Reply, String>) {
+        if let Some(b) = self.bar.as_mut().filter(|b| b.buddy == buddy) {
+            b.waiting = None;
+            if result.is_err() && !b.voice && b.text().is_empty() { b.set_text(&asked); }      // ready to try again
+        }
+        if self.bar.is_some() { self.attend(buddy); }
+        let Some(i) = self.index_of(buddy) else { return };
+        let _ = self.crew.brains[i].act("idle");
+        let reply = match result {
+            Err(problem) => { self.crew.brains[i].answer(&problem); return; }
+            Ok(r) => r,
+        };
+        self.crew.brains[i].answer(&reply.text);
+        let talk = self.talks.entry(buddy).or_default();
+        talk.push(Message { mine: false, text: asked });
+        talk.push(Message { mine: true, text: reply.tagged() });
+        let extra = talk.len().saturating_sub(ai::REMEMBER);
+        talk.drain(..extra);
+        let brains = &self.crew.brains;
+        self.talks.retain(|id, _| brains.iter().any(|b| b.id == *id));
+        match reply.trick {
+            Some(Trick::Draw(kind)) => self.perform(if kind == "heart" { Action::Heart } else { Action::Star }, buddy),
+            Some(t) => {
+                let (cmd, args) = match t {
+                    Trick::Act(a) => ("act", json!({"action": a})),
+                    Trick::Fx(k) => ("fx", json!({"kind": k})),
+                    _ => ("walk", json!({"to": "cursor"})),
+                };
+                let _ = self.crew.brains[i].command(cmd, &args, &self.crew.world);
+            }
+            None => {}
         }
     }
 
@@ -834,7 +1021,16 @@ impl App {
         // Above the buddies only while you're using it, so it never covers your other apps.
         // The wheel and box select are drawn on the overlay, so it steps back for those too.
         st.keep_on_top(st.focused() && self.wheel.is_none() && self.marquee.is_none());
-        let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains);
+        // The model list stays fresh while its page is open, so there's no button to press after installing one.
+        if st.page() == studio::AI && self.settings.ai && self.ai.looked.map_or(true, |t| t.elapsed() > LOOK_AGAIN) { self.ai.look(&self.settings.ai_address); }
+        let address = self.settings.ai_address.clone();
+        let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains, &self.ai);
+        if self.settings.ai_address != address { self.ai.forget(); }
+        if !self.settings.ai && (self.bar.is_some() || self.ai.busy()) {
+            self.ai.cancel();
+            self.close_bar(false);
+        }
+        if let Some(url) = out.open { win::open_page(url); }
         if out.add > 0 {
             for _ in 0..out.add {
                 let near = (!self.crew.brains.is_empty()).then_some(0);
@@ -866,6 +1062,9 @@ impl App {
         if out.try_menu {
             let c = win::cursor();
             if let Some(id) = self.crew.brains.first().map(|b| b.id) { self.open_menu(id, (c.0 as f64, c.1 as f64)); }
+        }
+        if out.talk {
+            if let Some(id) = self.crew.brains.first().map(|b| b.id) { self.open_bar(id); }
         }
         if out.close {
             self.studio = None;
@@ -991,6 +1190,20 @@ impl App {
                     let c = win::cursor();
                     if let Some(id) = self.crew.brains.first().map(|b| b.id) { self.open_menu(id, (c.0 as f64, c.1 as f64)); }
                 }
+                Shell::Hotkey(k @ (7 | 8)) => {
+                    self.set_user_hidden(false);
+                    let c = self.last_cursor;
+                    let near = |b: &Brain| (b.x - c.0).hypot(b.y - c.1);
+                    let id = self.crew.brains.iter().min_by(|a, b| near(a).total_cmp(&near(b))).map(|b| b.id);
+                    let talking = self.bar.as_ref().map(|b| (b.buddy, b.focused));
+                    match (talking, id) {
+                        (Some((_, true)), _) if k == 7 => self.close_bar(true),
+                        (Some((who, _)), _) => self.open_bar(who),      // back to the same conversation
+                        (None, Some(id)) => self.open_bar(id),
+                        _ => {}
+                    }
+                    if k == 8 { if let Some(b) = &mut self.bar { b.voice = !b.voice; self.speak_soon = true; } }
+                }
                 Shell::Hotkey(3) => { self.set_user_hidden(false); self.summon(); }
                 Shell::Hotkey(4) => {
                     if !self.crew.brains.is_empty() { let _ = self.crew.brains[0].command("draw", &json!({"kind": "clear"}), &self.crew.world); }
@@ -1021,6 +1234,7 @@ impl App {
             let c = (c.0 as f64, c.1 as f64);
             self.menu_step(c);
             if self.marquee.is_some() { self.select_step(c); }
+            self.bar_step();
             self.mouse(c);
             (c, win::last_input().1)
         } else {
@@ -1063,6 +1277,7 @@ impl App {
     /// Reads one new speech bubble aloud, if the robot voice is on.
     fn speak_bubbles(&mut self, now: f64) {
         if !self.settings.voice || self.screen.is_none() || self.hidden { return; }
+        if self.bar.as_ref().is_some_and(|b| b.voice) { return; }     // the microphone would hear it and answer itself
         let (volume, overlap) = (self.settings.voice_volume, self.settings.voice_overlap);
         let voice = self.voice.get_or_insert_with(Voice::new);
         for b in &mut self.crew.brains {
@@ -1085,6 +1300,8 @@ impl App {
         if hide == self.hidden { return; }
         if hide {
             self.close_menu();
+            self.close_bar(false);
+            self.ai.cancel();
             self.end_select(false);
             if let Some(v) = &self.voice { v.stop(); }
         }
@@ -1108,6 +1325,10 @@ impl App {
         self.next_platforms = 0.0;
         self.close_menu();
         self.end_select(true);
+        if let Some(b) = &mut self.bar {
+            let c = win::cursor();
+            b.moved_monitor(win::work_area_at(c.0, c.1));
+        }
         if let Some(s) = &mut self.screen {
             unsafe { let _ = SetWindowPos(s.overlay, HWND_TOPMOST, b.0, b.1, b.2 - b.0, b.3 - b.1, SWP_NOACTIVATE); }
             s.scene.set_bounds(b);
@@ -1164,7 +1385,7 @@ pub fn run(opt: Options) -> i32 {
         unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
         let b = win::virtual_screen();
         let ui = unsafe { GetDpiForSystem() } as f64 / 96.0;
-        let made = unsafe { make_windows(b, ui) }.and_then(|(overlay, grab, menu, select)| {
+        let made = unsafe { make_windows(b, ui) }.and_then(|Windows { overlay, grab, menu, select }| {
             let gpu = Gpu::new(overlay, (b.2 - b.0) as u32, (b.3 - b.1) as u32, ui as f32, if opt.software { Driver::Software } else { Driver::Auto })?;
             Ok(Screen { had_gpu: !gpu.software, gpu: Some(gpu), lost_at: Instant::now(), tried_at: Instant::now(), scene: Scene::new(b, ui as f32), overlay, grab, menu, select, grab_at: None, grab_id: None, grab_lock: None })
         });
@@ -1191,7 +1412,7 @@ pub fn run(opt: Options) -> i32 {
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
         bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
         now: 0.0, next_platforms: 0.0, next_keys: 0.0, key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
-        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
+        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, draft: String::new(), attention: 0.0, speak_soon: false, before_bar: HWND::default(), talks: HashMap::new(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
     app.apply_settings();
     if app.remember_crew { win::repair_startup(); }
@@ -1203,6 +1424,7 @@ pub fn run(opt: Options) -> i32 {
     app.note_crew();
     app.flush_settings(true);
     app.studio = None;
+    app.bar = None;
     if let Some(s) = &app.screen { win::remove_tray(s.overlay); }
     code
 }
@@ -1233,7 +1455,7 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool, softwar
         if app.screen.is_some() && t >= next_busy {
             next_busy = t + 1.0;
             app.note_crew();
-            let own = app.screen.as_ref().map_or([0, 0, 0, 0], |s| [s.overlay.0 as isize, s.grab.0 as isize, s.menu.0 as isize, s.select.0 as isize]);
+            let own = app.screen.as_ref().map_or([0; 5], |s| [s.overlay.0 as isize, s.grab.0 as isize, s.menu.0 as isize, s.select.0 as isize, app.bar.as_ref().map_or(0, |b| b.hwnd().0 as isize)]);
             let hide = app.user_hidden || (bench.is_none() && win::busy_fullscreen(own));
             app.set_hidden(hide);
         }

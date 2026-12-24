@@ -18,7 +18,7 @@ const DWELL: f32 = 0.11;              // how long the pointer rests on a section
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Act(&'static str), Doodle, Heart, Star, Ledge, ClearInk, Fire, Rain, Bomb, Fireworks, Snow,
-    Add, AddTen, Remove, RemoveAll, Bigger, Smaller, Summon, Name, Studio(u8), Select, HideAll, Quit,
+    Add, AddTen, Remove, RemoveAll, Bigger, Smaller, Summon, Name, Talk, Studio(u8), Select, HideAll, Quit,
 }
 
 impl Action {
@@ -41,10 +41,10 @@ const fn it(icon: &'static str, label: &'static str, hint: &'static str, action:
 
 pub const SECTIONS: [Section; 5] = [
     Section { icon: "♪", label: "Play", color: 0xD77757, items: &[
+        it("✉", "Talk", "Talk to this buddy", Action::Talk),
         it("♪", "Dance", "Dance", Action::Act("dance")),
         it("↻", "Backflip", "Do a backflip", Action::Act("backflip")),
         it("★", "Party", "Dance with confetti", Action::Act("celebrate")),
-        it("➤", "Chase", "Chase my cursor", Action::Act("chase")),
         it("♥", "Love", "Show some love", Action::Act("love")),
         it("☾", "Nap", "Take a nap", Action::Act("sleep")),
         it("◎", "Summon", "Call everyone to my cursor", Action::Summon),
@@ -64,6 +64,7 @@ pub const SECTIONS: [Section; 5] = [
         it("●", "Bomb", "Drop a bomb", Action::Bomb),
         it("✦", "Fireworks", "Fireworks", Action::Fireworks),
         it("❄", "Snow", "Let it snow", Action::Snow),
+        it("➤", "Chase", "Chase my cursor", Action::Act("chase")),
     ]},
     Section { icon: "☻", label: "Crew", color: 0x4DD599, items: &[
         it("+", "Add", "Add a buddy", Action::Add),
@@ -716,7 +717,7 @@ mod tests {
         let (x, y) = polar(&w, item_angle(0, 0), 160.0);
         assert_eq!(w.right_release(x, y), Outcome::Nothing);
         w.step(0.4);
-        assert_eq!(w.right_release(x, y), Outcome::Run(Action::Act("dance")));
+        assert_eq!(w.right_release(x, y), Outcome::Run(Action::Talk));
     }
 
     #[test]

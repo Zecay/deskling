@@ -7,9 +7,11 @@
 - Deskling Studio: looks, personality, physics, menu themes and Unleashed mode
 - Import your own hats and glasses
 - Nametags, a crew that comes back after a restart, and starting with Windows
+- Talking to buddies, by typing or speaking, with a model on your own PC
 
 ## Next: 1.0
 
+- Buddies that push, drag and minimize windows, off by default, with an instant stop
 - Built-in pixel editor with per-pose animation preview
 - Species packs: cats, ghosts, robots, slimes, your own
 - Friendships and rivals, per-buddy settings

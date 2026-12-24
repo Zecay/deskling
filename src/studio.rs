@@ -19,16 +19,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ai::{self, Ai, Endpoint};
 use crate::win;
 use crate::brain::{Brain, Mode, Tune, LINE_KEYS, SPEECH_BUILT_IN, SPEECH_ONLY_MINE};
 use crate::crowd::MAX_BUDDIES;
 use crate::gpu::Color;
 use crate::menu::THEMES;
-use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_LINE, MAX_NAME, MAX_PHRASES, PATTERNS, SPEECH_MODES, TRAILS};
+use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_LINE, MAX_NAME, MAX_PHRASES, MAX_STYLE, PATTERNS, SPEECH_MODES, TRAILS};
 use crate::sprites;
 use crate::wear::{self, Slot, Wardrobe, Wear};
 
-pub const PAGES: [(&str, &str, &str); 8] = [
+pub const PAGES: [(&str, &str, &str); 9] = [
     ("✦", "Look", "Colors, patterns and accessories for your crew."),
     ("☺", "Personality", "How they behave."),
     ("⚙", "World", "Physics, size and what they're allowed to do."),
@@ -37,13 +38,15 @@ pub const PAGES: [(&str, &str, &str); 8] = [
     ("?", "About", "Controls, privacy and version."),
     ("✎", "Speech", "Write what your crew says, and when."),
     ("☻", "Crew", "Who lives on your desktop, and what they're called."),
+    ("✉", "AI chat", "Talk to your buddies with a model on your own PC."),
 ];
 /// Sidebar order. Page numbers stay fixed because the right-click menu links to them.
-const NAV: [usize; 8] = [0, 1, 6, CREW, 2, 3, 4, 5];
+const NAV: [usize; 9] = [0, 1, 6, AI, CREW, 2, 3, 4, 5];
 pub const CREW: usize = 7;
+pub const AI: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Field { Phrase(usize), New, Line(usize), Name(u32) }
+enum Field { Phrase(usize), New, Line(usize), Name(u32), Style, Address }
 
 const WIDTH: f32 = 920.0;
 const HEIGHT: f32 = 660.0;
@@ -474,7 +477,7 @@ impl Ui<'_> {
             *focus = Some(me);
         }
         let mut entered = false;
-        let most = if matches!(me, Field::Name(_)) { MAX_NAME } else { MAX_LINE };
+        let most = match me { Field::Name(_) => MAX_NAME, Field::Style => MAX_STYLE, _ => MAX_LINE };
         if *focus == Some(me) {
             let input = self.input;
             for &c in &input.chars {
@@ -539,7 +542,7 @@ impl Ui<'_> {
 
 #[derive(Default)]
 pub struct Out {
-    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool,
+    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub open: Option<&'static str>,
     pub import: Option<Slot>, pub delete: Option<(Slot, String)>,
 }
 
@@ -565,6 +568,7 @@ pub struct Studio {
     again: bool,
     count: usize,
     reveal: Option<u32>,         // scroll to this buddy's name
+    ai_seen: u32,
 }
 
 impl Studio {
@@ -600,7 +604,7 @@ impl Studio {
             let _ = SetForegroundWindow(hwnd);
             INPUT.with(|i| *i.borrow_mut() = Input { dirty: true, ..Input::default() });
             Ok(Studio { hwnd, factory, target: None, art: HashMap::new(), fonts, k, page: page.min(PAGES.len() - 1), scroll: [0.0; PAGES.len()], extent: 0.0, active: None,
-                        focus: None, numbers: Numbers::default(), draft: String::new(), on_top: false, began: Instant::now(), last: Instant::now(), again: false, count: 0, reveal: None })
+                        focus: None, numbers: Numbers::default(), draft: String::new(), on_top: false, began: Instant::now(), last: Instant::now(), again: false, count: 0, reveal: None, ai_seen: 0 })
         }
     }
 
@@ -621,6 +625,7 @@ impl Studio {
     }
 
     pub fn hwnd(&self) -> HWND { self.hwnd }
+    pub fn page(&self) -> usize { self.page }
     pub fn is_on_top(&self) -> bool { self.on_top }
     pub fn focused(&self) -> bool { unsafe { GetForegroundWindow() == self.hwnd } }
 
@@ -668,7 +673,7 @@ impl Studio {
     }
 
     /// Called every loop. It only draws when something happened, so an idle Studio is nearly free.
-    pub fn frame(&mut self, s: &mut Settings, closet: &Wardrobe, crew: &mut [Brain]) -> Out {
+    pub fn frame(&mut self, s: &mut Settings, closet: &Wardrobe, crew: &mut [Brain], brain: &Ai) -> Out {
         let mut out = Out::default();
         let count = crew.len();
         let input = INPUT.with(|i| {
@@ -689,6 +694,10 @@ impl Studio {
         if closet.hats.len() + closet.glasses.len() != self.art.len() { self.again = true; }
         if count != self.count {
             self.count = count;
+            self.again = true;
+        }
+        if brain.version != self.ai_seen {
+            self.ai_seen = brain.version;
             self.again = true;
         }
         if !input.dirty && !animate && !self.again { return out; }
@@ -738,6 +747,7 @@ impl Studio {
             3 => page_menu(&mut ui, s, &mut out),
             4 => page_general(&mut ui, s),
             5 => page_about(&mut ui),
+            AI => page_ai(&mut ui, s, brain, &mut self.focus, &mut out, t),
             _ => page_speech(&mut ui, s, &mut self.draft, &mut self.focus, &mut out, t),
         }
         self.extent = ui.y - start + 16.0 * k;
@@ -1045,6 +1055,84 @@ fn page_crew(ui: &mut Ui, s: &mut Settings, crew: &mut [Brain], focus: &mut Opti
     found
 }
 
+fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, out: &mut Out, t: f64) {
+    let k = ui.k;
+    if ui.input.pressed { *focus = None; }
+    ui.heading("Talk to your buddies");
+    ui.toggle("AI chat", "Buddies answer using a free AI model that runs on your PC", &mut s.ai);
+    ui.y += 4.0 * k;
+    if !s.ai {
+        ui.para("Type or speak to a buddy and they answer in a speech bubble. They can dance, jump, draw a heart or come over when you ask.", 2.0);
+        ui.para("It uses a model app on your own PC, such as Ollama or LM Studio. No account, no cost, and nothing you type leaves your PC.", 2.0);
+        return;
+    }
+    let count: usize = ai.servers.iter().map(|a| a.models.len()).sum();
+    let picked = ai::choose(&ai.servers, &s.ai_model).map(|(a, m)| (a.name.clone(), m.to_string()));
+    let bad_address = !s.ai_address.trim().is_empty() && Endpoint::parse(&s.ai_address).is_none();
+    let (color, status) = if bad_address { ([0.95, 0.42, 0.45, 1.0], "That address isn't on this PC".to_string()) }
+        else if let Some(a) = ai.servers.iter().find(|a| !a.models.is_empty()) {
+            (rgb(0x4DD599), format!("{} is ready with {count} {}", a.name, if count == 1 { "model" } else { "models" }))
+        }
+        else if let Some(a) = ai.servers.first() { (rgb(0xFFD23F), format!("{} is running, but has no models yet", a.name)) }
+        else if ai.looked.is_none() { (rgb(0xFFD23F), "Looking for a model app...".to_string()) }
+        else { (rgb(0xFFD23F), "No model app is running yet".to_string()) };
+    let (x, w, y) = (ui.x, ui.w, ui.y);
+    ui.fill(x, y, w, 38.0 * k, 9.0 * k, PANEL);
+    ui.dot(x + 19.0 * k, y + 19.0 * k, 5.0 * k, color);
+    ui.text(&status, &ui.f.body, x + 36.0 * k, y + 9.0 * k, w - 46.0 * k, 24.0 * k, INK);
+    ui.y += 50.0 * k;
+    if count == 0 && !bad_address {
+        ui.heading("Get started");
+        ui.para("1.  Install Ollama or LM Studio. Both are free.", 1.0);
+        ui.para("2.  Download a small model in it, such as Llama 3.2 3B. It's about 2 GB.", 1.0);
+        ui.para("3.  Leave the app open. This page notices it by itself.", 1.0);
+        ui.y += 4.0 * k;
+        match ui.buttons(&["Get Ollama", "Get LM Studio"]) {
+            Some(0) => out.open = Some("https://ollama.com/download"),
+            Some(_) => out.open = Some("https://lmstudio.ai/download"),
+            None => {}
+        }
+    }
+    if count > 0 {
+        if ui.buttons(&["Talk to a buddy"]).is_some() { out.talk = true; }
+        ui.text("Or right-click one and pick Play > Talk. Ctrl+Alt+Shift+T types, Ctrl+Alt+Shift+V speaks.", &ui.f.small, x, ui.y - 4.0 * k, w, 18.0 * k, MUTED);
+        ui.y += 20.0 * k;
+        ui.heading("Model");
+        for a in &ai.servers {
+            for m in &a.models {
+                let y = ui.y;
+                let on = picked.as_ref().is_some_and(|p| p.0 == a.name && p.1 == *m);
+                if ui.clicked(x, y, w, 34.0 * k) && s.ai_model != *m {
+                    s.ai_model.clone_from(m);
+                    ui.changed = true;
+                }
+                ui.fill(x, y, w, 34.0 * k, 8.0 * k, CARD);
+                if on { ui.edge(x, y, w, 34.0 * k, 8.0 * k, ACCENT, 1.5 * k); }
+                else if ui.over(x, y, w, 34.0 * k) { ui.edge(x, y, w, 34.0 * k, 8.0 * k, LINE, 1.0 * k); }
+                ui.dot(x + 19.0 * k, y + 17.0 * k, 6.0 * k, if on { ACCENT } else { PANEL });
+                let short: String = if m.chars().count() > 46 { m.chars().take(45).chain(['…']).collect() } else { m.clone() };
+                ui.text(&short, &ui.f.body, x + 36.0 * k, y + 7.0 * k, w - 220.0 * k, 22.0 * k, INK);
+                let (note, c) = if ai::runs_online(m) { ("Online, not on your PC", [0.95, 0.42, 0.45, 1.0]) } else { (a.name.as_str(), MUTED) };
+                ui.text(note, &ui.f.center, x + w - 176.0 * k, y, 172.0 * k, 34.0 * k, c);
+                ui.y += 40.0 * k;
+            }
+        }
+    }
+    ui.heading("Their personality");
+    let y = ui.y;
+    if ui.field(x, y, w, &mut s.ai_style, "Describe them, for example: a grumpy pirate who loves snacks", Field::Style, focus, t) { *focus = None; }
+    ui.y += 46.0 * k;
+    ui.heading("Address");
+    let y = ui.y;
+    if ui.field(x, y, w, &mut s.ai_address, "Found automatically", Field::Address, focus, t) { *focus = None; }
+    ui.y += 40.0 * k;
+    ui.text("Only for other model apps, for example localhost:5000. It has to be on this PC.", &ui.f.small, x, ui.y, w, 18.0 * k, if bad_address { [0.95, 0.42, 0.45, 1.0] } else { MUTED });
+    ui.y += 28.0 * k;
+    ui.heading("Privacy");
+    ui.para("The model only gets your messages, this buddy's name and the personality above. Chats are forgotten when Deskling closes.", 2.0);
+    ui.para("The microphone button uses Windows' own voice typing. Microsoft turns your speech into text online, so type instead if you want everything to stay on your PC.", 2.0);
+}
+
 fn page_world(ui: &mut Ui, s: &mut Settings) {
     let l = s.limits();
     let k = ui.k;
@@ -1125,9 +1213,9 @@ fn page_about(ui: &mut Ui) {
     ui.para("Drag to carry, flick to throw, click to poke, double-click for a backflip, scroll to resize, right-click for the menu.", 2.0);
     ui.para("In the menu: P or middle-click pins a favourite, Shift+arrows reorders pins, Esc goes back.", 2.0);
     ui.heading("Hotkeys (Ctrl+Alt+Shift)");
-    ui.para("B menu   ·   H hide or show   ·   S summon everyone   ·   C clear   ·   G select a group   ·   R remove all", 1.0);
+    ui.para("B menu   ·   H hide or show   ·   S summon everyone   ·   T type to one   ·   V speak to one   ·   C clear   ·   G select a group   ·   R remove all", 2.0);
     ui.heading("Privacy");
-    ui.para("No telemetry, no accounts and no network use beyond a local port on your own PC. Typing detection never sees which keys you press.", 2.0);
+    ui.para("No telemetry, no accounts, and Deskling only ever connects to your own PC. Typing detection never sees which keys you press.", 2.0);
     ui.heading("About");
     ui.para("Deskling is basically Clawd living on your desktop. It's an unofficial, fan-made project, not made by or affiliated with Anthropic.", 2.0);
 }

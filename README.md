@@ -6,7 +6,7 @@
 
 <p align="center"><a href="https://zecay.dev/download/deskling/"><b>Download for Windows</b></a> · More projects: <a href="https://zecay.dev">zecay.dev</a></p>
 
-Deskling puts Clawd and up to 199 friends on your screen. They walk on your taskbar and windows, pile up, play tag, draw on your screen and get thrown around. Everything is customizable, and Claude Code can control them.
+Deskling puts Clawd and up to 199 friends on your screen. They walk on your taskbar and windows, pile up, play tag, draw on your screen and get thrown around. Everything is customizable, you can talk to them, and Claude Code can control them.
 
 <!-- Add a GIF demo here: ![Deskling](docs/demo.gif) -->
 
@@ -20,7 +20,8 @@ Deskling puts Clawd and up to 199 friends on your screen. They walk on your task
 - **200 buddies at 60 fps**, drawn on the GPU
 - **One small `.exe`** with nothing to install
 - **Deskling Studio** to customize looks, personality, physics and the menu
-- **Private:** no telemetry, no accounts, no internet ([details](PRIVACY.md))
+- **Talk to them** with a free AI model that runs on your own PC, off by default
+- **Private:** no telemetry, no accounts, and Deskling never contacts the internet itself ([details](PRIVACY.md))
 
 ## Install
 
@@ -61,12 +62,23 @@ Open it from the menu, or launch the `.exe` again while it's running.
 | **Look** | Colors, gradients, stripes, spots, hats, glasses, your own imported hat and glasses images, trails, glow |
 | **Personality** | Energy, chattiness, curiosity, sleepiness, playfulness, chaos, presets |
 | **Speech** | Your own lines, lines for specific moments, optional robot voice |
+| **AI chat** | Talk to your buddies, pick the model, describe their personality |
 | **Crew** | Add or remove buddies, name them, show or hide nametags, bring the same crew back after a restart |
 | **World** | Size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
 | **Menu** | Style, theme, accent color, size, opacity, animation speed |
 | **General** | Unleashed mode, start with Windows, chatty, type along, pause while the menu is open, sounds |
 
 **Unleashed mode** removes the normal limits: thousands of buddies, giant sizes and extreme physics. Your PC sets the real limit. If it gets too heavy, press **Ctrl+Alt+Shift+R** to remove everyone. With nobody left, click the tray icon to bring a buddy back.
+
+## Talk to them
+
+1. Install [Ollama](https://ollama.com/download) or [LM Studio](https://lmstudio.ai/download). Both are free.
+2. Download a small model in it, such as Llama 3.2 3B (about 2 GB).
+3. Turn on **Studio > AI chat**. Deskling finds the app by itself.
+
+Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar to whichever corner you like. The microphone button lets you speak instead, using Windows' voice typing: pause, and it sends.
+
+Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over. That list is fixed, so the model can't open apps, read your screen or change anything on your PC.
 
 ## Hotkeys
 
@@ -77,6 +89,8 @@ Hold **Ctrl+Alt+Shift** and press:
 | B | Open the menu |
 | H | Hide or show everyone |
 | S | Summon everyone to the pointer |
+| T | Type to a buddy |
+| V | Speak to a buddy |
 | C | Clear drawings |
 | G | Select a group |
 | R | Remove every buddy |
