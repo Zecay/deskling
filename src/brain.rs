@@ -178,13 +178,19 @@ impl Default for Tune {
     }
 }
 
+/// Left, top, right, bottom.
+pub type Room = (f64, f64, f64, f64);
+
+pub fn room_gap(r: &Room, x: f64, y: f64) -> f64 { (r.0 - x).max(x - r.2).max(0.0).hypot((r.1 - y).max(y - r.3).max(0.0)) }
+
 pub struct World {
     pub tune: Tune,
     pub speech: Arc<Speech>,
     pub platforms: Vec<Platform>,
     pub ground_len: usize,
     pub cursor: P,
-    pub bounds: (f64, f64, f64, f64),
+    /// The areas buddies may be in. Usually one: every monitor together.
+    pub rooms: Vec<Room>,
     pub key_presses: u32,
     pub idle_s: f64,
     pub hour: u32,
@@ -199,8 +205,13 @@ pub struct World {
 impl World {
     pub fn new(ground: Vec<Platform>) -> Self {
         let by_key = ground.iter().map(|p| (p.key, *p)).collect();
-        World { tune: Tune::default(), speech: Arc::default(), ground_len: ground.len(), platforms: ground, cursor: (0.0, 0.0), bounds: (0.0, 0.0, 1920.0, 1080.0), key_presses: 0,
+        World { tune: Tune::default(), speech: Arc::default(), ground_len: ground.len(), platforms: ground, cursor: (0.0, 0.0), rooms: vec![(0.0, 0.0, 1920.0, 1080.0)], key_presses: 0,
                 idle_s: 0.0, hour: 12, snaps: Vec::new(), order: Vec::new(), xs: Vec::new(), pad: 0.0, riders: HashMap::new(), by_key }
+    }
+    /// The area this point is in, or the closest one.
+    pub fn room(&self, x: f64, y: f64) -> Room {
+        if let [only] = self.rooms[..] { return only; }
+        self.rooms.iter().copied().min_by(|a, b| room_gap(a, x, y).total_cmp(&room_gap(b, x, y))).unwrap_or((0.0, 0.0, 1920.0, 1080.0))
     }
     pub fn platform(&self, key: i64) -> Option<Platform> { self.by_key.get(&key).copied() }
     /// Slots of the buddies whose x was within reach of this range when the frame began.
@@ -369,7 +380,8 @@ impl Brain {
 
     fn ceiling(&self, w: &World) -> Platform {
         let reach = HALF_W * self.unit;
-        Platform { key: CEILING_KEY, x1: w.bounds.0 + reach, x2: (w.bounds.2 - reach).max(w.bounds.0 + reach), y: w.bounds.1 + HEIGHT * self.unit, kind: Kind::Ceiling }
+        let (l, t, r, _) = w.room(self.x, self.y);
+        Platform { key: CEILING_KEY, x1: l + reach, x2: (r - reach).max(l + reach), y: t + HEIGHT * self.unit, kind: Kind::Ceiling }
     }
 
     pub fn charred(&self) -> bool { self.now < self.charred_until }
@@ -403,8 +415,9 @@ impl Brain {
 
     fn span(&self, w: &World) -> (f64, f64) {
         let p = self.plat.unwrap();
-        let lo = p.x1.max(w.bounds.0 + HALF_W * self.unit);
-        let hi = p.x2.min(w.bounds.2 - HALF_W * self.unit);
+        let (l, _, r, _) = w.room(self.x, self.y);
+        let lo = p.x1.max(l + HALF_W * self.unit);
+        let hi = p.x2.min(r - HALF_W * self.unit);
         if lo <= hi { (lo, hi) } else { (p.x1, p.x2) }
     }
 
@@ -432,7 +445,8 @@ impl Brain {
             }
             _ if self.plat.is_some() => self.shift(dx, w),
             _ => {
-                let new = clamp(self.x + dx, w.bounds.0 + HALF_W * self.unit, w.bounds.2 - HALF_W * self.unit);
+                let (l, _, r, _) = w.room(self.x, self.y);
+                let new = clamp(self.x + dx, l + HALF_W * self.unit, r - HALF_W * self.unit);
                 let moved = (new - self.x).abs();
                 self.x = new;
                 moved
@@ -485,9 +499,7 @@ impl Brain {
             self.last_cmd = now;
             self.next_chat = now + self.rng.range(60.0, 150.0) / self.tune.chatter.max(0.1);
             if self.x == 0.0 && self.y == 0.0 {
-                self.x = self.rng.range(w.bounds.0 + HALF_W * self.unit, w.bounds.2 - HALF_W * self.unit);
-                self.y = w.bounds.1 + HEIGHT * self.unit;
-                self.start_fall(0.0);
+                self.drop_in(&w.rooms);
             }
         }
         if w.key_presses > 0 { self.typing_until = now + TYPING_HOLD; }
@@ -569,7 +581,7 @@ impl Brain {
 
     pub fn hold(&mut self, cx: f64, cy: f64, w: &World) {
         if self.mode != Mode::Held { return; }
-        let (l, t, r, b) = w.bounds;
+        let (l, t, r, b) = w.room(cx, cy);
         self.x = clamp(cx + self.grip.0, l, r);
         self.y = clamp(cy + self.grip.1, t + HEIGHT * self.unit, b);
         self.samples.push((self.now, self.x, self.y));
@@ -781,7 +793,7 @@ impl Brain {
         self.air_drag = 3.0;
     }
 
-    fn launch(&mut self, vx: f64, vy: f64, spin: f64, bouncy: bool) {
+    pub fn launch(&mut self, vx: f64, vy: f64, spin: f64, bouncy: bool) {
         self.mode = Mode::Fall;
         self.sub = "";
         self.plat = None;
@@ -794,6 +806,21 @@ impl Brain {
         self.air_drag = if bouncy { 0.15 } else { 0.0 };
         self.flight_peak = if bouncy { self.flight_peak.max(vx.hypot(vy) / self.unit) } else { 0.0 };
         if vx != 0.0 { self.facing = if vx > 0.0 { 1 } else { -1 }; }
+    }
+
+    /// Starts over at the top of an area he's allowed in, and drops from there.
+    pub fn drop_in(&mut self, rooms: &[Room]) {
+        // Wider areas get more of them, so a crew spreads out evenly.
+        let mut pick = self.rng.f() * rooms.iter().map(|r| r.2 - r.0).sum::<f64>();
+        let Some(&(l, t, r, _)) = rooms.iter().find(|r| { pick -= r.2 - r.0; pick <= 0.0 }).or(rooms.last()) else { return };
+        self.cancel_pen();
+        self.hop = None;
+        self.goal = None;
+        self.angle = 0.0;
+        self.spin = 0.0;
+        self.x = self.rng.range(l + HALF_W * self.unit, r - HALF_W * self.unit);
+        self.y = t + HEIGHT * self.unit;
+        self.start_fall(0.0);
     }
 
     /// Launched from a spawn point, popping out of another buddy.
@@ -825,12 +852,14 @@ impl Brain {
             self.vx *= top / speed;
             self.vy *= top / speed;
         }
+        // From before he moves: however fast he goes, he can't end up on the far side of a wall.
+        let room = w.room(self.x, self.y);
         self.y += self.vy * dt;
         self.x += self.vx * dt;
         self.angle = (self.angle + self.spin * dt).rem_euclid(360.0);
         if self.bouncy { self.flight_peak = self.flight_peak.max(self.vx.hypot(self.vy) / u); }
-        self.walls(dt, w);
-        if self.tune.gravity < 0.0 && self.vy == 0.0 && self.y <= w.bounds.1 + HEIGHT * u {
+        self.walls(dt, room);
+        if self.tune.gravity < 0.0 && self.vy == 0.0 && self.y <= room.1 + HEIGHT * u {
             self.plat = Some(self.ceiling(w));
             self.angle = 0.0;
             if self.bouncy && self.vx.abs() > SLIDE_MIN * u {
@@ -851,7 +880,7 @@ impl Brain {
                 && best.map_or(true, |b| p.y < b.y) { best = Some(p); }
         }
         let Some(p) = best else {
-            if self.y > w.bounds.3 + HEIGHT * u { self.rescue(w); }
+            if self.y > room.3 + HEIGHT * u { self.rescue(w); }
             return;
         };
         self.y = p.y;
@@ -886,8 +915,9 @@ impl Brain {
     /// The physics numbers can be anything the user typed. If they ever break the maths, he starts over mid-screen.
     fn recover(&mut self, w: &World) {
         if [self.x, self.y, self.vx, self.vy, self.angle, self.spin].iter().all(|v| v.is_finite()) { return; }
-        self.x = (w.bounds.0 + w.bounds.2) / 2.0;
-        self.y = w.bounds.1 + HEIGHT * self.unit;
+        let (l, t, r, _) = w.rooms[0];
+        self.x = (l + r) / 2.0;
+        self.y = t + HEIGHT * self.unit;
         self.angle = 0.0;
         self.spin = 0.0;
         self.hop = None;
@@ -920,9 +950,8 @@ impl Brain {
         1.0 - self.tune.friction * self.glide
     }
 
-    fn walls(&mut self, dt: f64, w: &World) {
+    fn walls(&mut self, dt: f64, (l, t, r, _): Room) {
         let u = self.unit;
-        let (l, t, r, _) = w.bounds;
         let (lo, hi) = (l + HALF_W * u, r - HALF_W * u);
         let mut hit: f64 = 0.0;
         if self.x < lo || self.x > hi {
@@ -957,12 +986,12 @@ impl Brain {
 
     fn slide(&mut self, dt: f64, w: &World) {
         let u = self.unit;
+        let (l, _, r, _) = w.room(self.x, self.y);
         self.x += self.vx * dt;
         self.slid += dt;
         let grip = if self.slid > MAX_GLIDE { SLIDE_FRICTION } else { SLIDE_FRICTION * self.tune.friction };
         let top = self.tune.max_speed * u;
         self.vx = clamp(self.vx * (-grip * dt).min(MAX_GAIN).exp(), -top, top);
-        let (l, _, r, _) = w.bounds;
         if !(l + HALF_W * u <= self.x && self.x <= r - HALF_W * u) {
             self.x = clamp(self.x, l + HALF_W * u, r - HALF_W * u);
             self.vx = -self.vx * WALL_BOUNCE;
@@ -1169,12 +1198,13 @@ impl Brain {
     fn try_hop(&mut self, w: &World) -> bool {
         let margin = 8.0 * self.unit;
         let reach = 220.0 * self.unit;
+        let room = w.room(self.x, self.y);
         let mut options = Vec::new();
         for p in &w.platforms {
             if self.plat.is_some_and(|m| m.key == p.key) { continue; }
             if p.y >= self.y - 12.0 * self.unit || p.x2 - p.x1 <= 2.0 * margin || !self.may_land(p, w) { continue; }
             let tx = clamp(self.x, p.x1 + margin, p.x2 - margin);
-            if (tx - self.x).abs() <= reach { options.push((*p, tx)); }
+            if (tx - self.x).abs() <= reach && room_gap(&room, tx, p.y) < 1.0 { options.push((*p, tx)); }
         }
         if options.is_empty() { return false; }
         let (p, tx) = self.rng.pick(&options);
@@ -1303,7 +1333,7 @@ impl Brain {
         }
         self.pen_tip = Some(tip);
         self.pen_off += (self.facing as f64 * 10.0 - self.pen_off) * (dt * 8.0).min(1.0);
-        let (l, t, r, b) = w.bounds;
+        let (l, t, r, b) = w.room(tip.0, tip.1);
         self.x = clamp(tip.0 - self.pen_off * u, l, r);
         self.y = clamp(tip.1 + 2.5 * u, t + HEIGHT * u, b);
     }
@@ -1531,7 +1561,7 @@ impl Brain {
     }
 
     fn walk_cmd(&mut self, args: &Value, w: &World) -> Result<String, String> {
-        let (l, _, r, _) = w.bounds;
+        let (l, _, r, _) = w.room(self.x, self.y);
         let to = args.get("to");
         let x = match (to.and_then(Value::as_str), to.and_then(Value::as_f64)) {
             (Some("cursor"), _) => w.cursor.0,
@@ -1554,7 +1584,7 @@ impl Brain {
 
     fn leap_cmd(&mut self, args: &Value, w: &World) -> Result<String, String> {
         let (tx, ty) = (number(args.get("x"), "x")?, number(args.get("y"), "y")?);
-        let (l, t, r, b) = w.bounds;
+        let (l, t, r, b) = w.room(tx, ty);
         let tx = clamp(tx, l + HALF_W * self.unit, r - HALF_W * self.unit);
         let ty = clamp(ty, t + HEIGHT * self.unit, b);
         if self.mode == Mode::Held { return Err("he is being held by the mouse right now".into()); }

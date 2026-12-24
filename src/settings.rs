@@ -14,6 +14,7 @@ pub const PATTERNS: [&str; 4] = ["Solid", "Gradient", "Stripes", "Spots"];
 pub const HATS: [&str; 5] = ["None", "Party", "Top hat", "Crown", "Beanie"];
 pub const GLASSES: [&str; 3] = ["None", "Shades", "Nerd"];
 pub const TRAILS: [&str; 3] = ["None", "Sparkles", "Hearts"];
+pub const MAX_CLOSED: usize = 32;
 pub const MAX_PHRASES: usize = 30;
 pub const MAX_LINE: usize = 80;
 pub const MAX_NAME: usize = 20;
@@ -51,6 +52,8 @@ pub struct Member { pub name: String, pub tint: String, pub size: f64 }
 pub struct Settings {
     pub nametags: bool,
     pub keep_crew: bool,
+    /// Monitors buddies stay away from. New ones are open until the user closes them.
+    pub closed_screens: Vec<String>,
     pub crew: Vec<Member>,
     /// Windows' own startup list is the truth, so this is filled in from there and never saved.
     pub autostart: bool,
@@ -83,7 +86,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { nametags: true, keep_crew: true, crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
+        Settings { nametags: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
                    ai: false, ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_spot: bar::DEFAULT_SPOT }
@@ -193,6 +196,9 @@ pub fn load(path: &Path) -> Settings {
     }
     flag(&saved, "nametags", &mut out.nametags);
     flag(&saved, "keep_crew", &mut out.keep_crew);
+    if let Some(v) = saved.get("closed_screens").and_then(Value::as_array) {
+        out.closed_screens = v.iter().filter_map(Value::as_str).filter(|s| s.len() <= 300).take(MAX_CLOSED).map(String::from).collect();
+    }
     if let Some(v) = saved.get("crew").and_then(Value::as_array) {
         for m in v.iter().take(MAX_BUDDIES) {
             let Some(tint) = m.get("color").and_then(Value::as_str).filter(|t| sprites::TINTS.iter().any(|x| x.0 == *t)) else { continue };
@@ -273,7 +279,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let crew: Vec<Value> = s.crew.iter().map(|c| json!({"name": c.name, "color": c.tint, "size": c.size})).collect();
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
-        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
+        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
         "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "spot": s.ai_spot},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
@@ -318,6 +324,7 @@ mod tests {
         s.skin = Skin { custom: true, color: 0x112233, color2: 0x445566, pattern: 2, hat: 3, glasses: 1, trail: 2, glow: true, glow_power: 1.5, hat_lift: 2.0, ..Skin::default() };
         s.custom_hat = "cap.png".into();
         s.nametags = false;
+        s.closed_screens = vec![r"\\?\DISPLAY#ABC1234#5&1&0&UID1".into()];
         s.ai = true;
         s.ai_spot = 5;
         s.ai_model = "llama3.2:3b".into();

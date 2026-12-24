@@ -191,6 +191,14 @@ pub fn choose<'a>(servers: &'a [Server], wanted: &str) -> Option<(&'a Server, &'
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trick { Act(&'static str), Fx(&'static str), Draw(&'static str), Come }
 
+impl Trick {
+    /// Its name with a capital, for people to read.
+    pub fn label(self) -> String {
+        let name = TRICKS.iter().find(|t| t.1 == self).map_or("", |t| t.0);
+        name.chars().take(1).flat_map(char::to_uppercase).chain(name.chars().skip(1)).collect()
+    }
+}
+
 const TRICKS: [(&str, Trick); 20] = [
     ("wave", Trick::Act("wave")), ("dance", Trick::Act("dance")), ("happy", Trick::Act("happy")), ("jump", Trick::Act("jump")),
     ("backflip", Trick::Act("backflip")), ("spin", Trick::Act("spin")), ("love", Trick::Act("love")), ("sit", Trick::Act("sit")),

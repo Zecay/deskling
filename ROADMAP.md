@@ -8,6 +8,7 @@
 - Import your own hats and glasses
 - Nametags, a crew that comes back after a restart, and starting with Windows
 - Talking to buddies, by typing or speaking, with a model on your own PC
+- Choosing which monitors they can use
 
 ## Next: 1.0
 
@@ -17,7 +18,7 @@
 - Friendships and rivals, per-buddy settings
 - Saved crews and profiles, like "Work" and "Party"
 - Outlines, capes and held items
-- Walk zones and allowed monitors
+- Walk zones
 - Weather, seasonal themes and sound packs
 - Code-signed releases, an installer and `winget`
 

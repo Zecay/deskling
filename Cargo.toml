@@ -15,6 +15,7 @@ winresource = "0.1"
 version = "0.58"
 features = [
     "Foundation_Numerics",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -30,6 +31,7 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_Console",

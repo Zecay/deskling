@@ -64,7 +64,7 @@ Open it from the menu, or launch the `.exe` again while it's running.
 | **Speech** | Your own lines, lines for specific moments, optional robot voice |
 | **AI chat** | Talk to your buddies, pick the model, describe their personality |
 | **Crew** | Add or remove buddies, name them, show or hide nametags, bring the same crew back after a restart |
-| **World** | Size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
+| **World** | Which monitors they can use, size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
 | **Menu** | Style, theme, accent color, size, opacity, animation speed |
 | **General** | Unleashed mode, start with Windows, chatty, type along, pause while the menu is open, sounds |
 
@@ -75,6 +75,8 @@ Open it from the menu, or launch the `.exe` again while it's running.
 1. Install [Ollama](https://ollama.com/download) or [LM Studio](https://lmstudio.ai/download). Both are free.
 2. Download a small model in it, such as Llama 3.2 3B (about 2 GB).
 3. Turn on **Studio > AI chat**. Deskling finds the app by itself.
+
+<p align="center"><img src="docs/screenshots/talk.png" width="560" alt="The talk bar, with a text box, a microphone button and four ideas to try"></p>
 
 Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar to whichever corner you like. The microphone button lets you speak instead, using Windows' voice typing: pause, and it sends.
 

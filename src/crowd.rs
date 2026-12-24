@@ -25,11 +25,10 @@ const CHATS: [(&str, &str); 9] = [
 pub struct Frame<'a> {
     pub ground: Vec<Platform>,
     pub cursor: (f64, f64),
-    pub bounds: (f64, f64, f64, f64),
+    pub rooms: &'a [Room],
     pub key_presses: u32,
     pub idle_s: f64,
     pub hour: u32,
-    pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
 pub struct Crew {
@@ -82,7 +81,8 @@ impl Crew {
         w.by_key.clear();
         for p in &w.platforms { w.by_key.insert(p.key, *p); }
         w.cursor = f.cursor;
-        w.bounds = f.bounds;
+        w.rooms.clear();
+        w.rooms.extend_from_slice(f.rooms);
         w.key_presses = f.key_presses;
         w.idle_s = f.idle_s;
         w.hour = f.hour;
@@ -269,7 +269,7 @@ pub mod tests {
     const DT: f64 = 1.0 / 30.0;
     const FLOOR: Platform = Platform { key: 0, x1: 0.0, x2: 1920.0, y: 1040.0, kind: Kind::Floor };
 
-    pub struct Town { pub crew: Crew, pub t: f64 }
+    pub struct Town { pub crew: Crew, pub t: f64, pub ground: Vec<Platform>, pub rooms: Vec<Room> }
     impl Town {
         pub fn new(xs: &[f64]) -> Self {
             let mut crew = Crew::new(1);
@@ -289,13 +289,13 @@ pub mod tests {
                 b.next_chat = 1e9;
                 crew.brains.push(b);
             }
-            Town { crew, t }
+            Town { crew, t, ground: vec![FLOOR], rooms: vec![(0.0, 0.0, 1920.0, 1080.0)] }
         }
         pub fn run(&mut self, seconds: f64) {
             for _ in 0..(seconds / DT).round() as usize {
                 self.t += DT;
-                let f = Frame { ground: vec![FLOOR], cursor: (0.0, 0.0), bounds: (0.0, 0.0, 1920.0, 1080.0), key_presses: 0,
-                                idle_s: 0.0, hour: 12, _marker: Default::default() };
+                let f = Frame { ground: self.ground.clone(), cursor: (0.0, 0.0), rooms: &self.rooms, key_presses: 0,
+                                idle_s: 0.0, hour: 12 };
                 self.crew.step(self.t, DT, f);
                 for b in &mut self.crew.brains { b.events.clear(); }
             }
@@ -547,6 +547,31 @@ pub mod tests {
     }
 
     #[test]
+    fn a_closed_monitor_in_the_middle_stops_them_from_both_sides() {
+        let (left, right) = ((0.0, 0.0, 1920.0, 1080.0), (3840.0, 0.0, 5760.0, 1080.0));
+        let mut t = Town::new(&[1700.0, 4000.0]);
+        t.rooms = vec![left, right];
+        t.ground = vec![FLOOR, Platform { key: 1, x1: 3840.0, x2: 5760.0, ..FLOOR }];
+        t.crew.brains[1].plat = Some(t.ground[1]);
+        let w = World { rooms: t.rooms.clone(), ..World::new(t.ground.clone()) };
+        let inside = |t: &Town| t.crew.brains[0].x < 1920.0 && t.crew.brains[1].x > 3840.0;
+        for (i, vx) in [(0, 9e6), (1, -9e6)] {      // thrown hard enough to cross the gap in a single step
+            t.crew.brains[i].tune.max_speed = 1e9;
+            t.crew.brains[i].launch(vx, -600.0, 0.0, true);
+        }
+        for _ in 0..240 { t.run(DT); assert!(inside(&t), "{} {}", t.crew.brains[0].x, t.crew.brains[1].x); }
+        t.crew.brains[0].command("walk", &serde_json::json!({"to": 5000}), &w).unwrap();
+        for _ in 0..240 { t.run(DT); assert!(inside(&t)); }
+        t.crew.brains[0].command("leap", &serde_json::json!({"x": 2900, "y": 900}), &w).unwrap();
+        t.run(4.0);
+        assert!(w.rooms.iter().any(|r| room_gap(r, t.crew.brains[0].x, 1000.0) == 0.0), "asked to go to the closed one, he picks the nearest open one");
+        t.crew.brains[0].drop_in(&[right]);
+        t.run(4.0);
+        let b = &t.crew.brains[0];
+        assert!(b.x > 3840.0 && b.y > 1000.0, "moved over and came down, on the floor or on a head: {} {}", b.x, b.y);
+    }
+
+    #[test]
     fn negative_gravity_lifts_them_to_the_top_and_they_come_back() {
         let mut t = Town::new(&[600.0]);
         t.crew.world.tune.gravity = -1.0;
@@ -554,7 +579,7 @@ pub mod tests {
         let b = &t.crew.brains[0];
         assert_eq!(b.y, 10.0 * b.unit, "standing on the top of the screen");
         assert!(b.on_ceiling());
-        let w = World { bounds: (0.0, 0.0, 1920.0, 1080.0), ..World::new(vec![FLOOR]) };
+        let w = World::new(vec![FLOOR]);
         let start = t.crew.brains[0].x;       // he may already have wandered
         let goal = if start < 900.0 { start + 300.0 } else { start - 300.0 };
         t.crew.brains[0].command("walk", &serde_json::json!({"to": goal}), &w).unwrap();

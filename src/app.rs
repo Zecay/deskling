@@ -15,14 +15,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ai::{self, Ai, Message, Question, Reply, Trick};
-use crate::bar::{self, Bar, Look};
-use crate::brain::{Brain, Event, Kind, Mode, Platform, Rng, Tune, HEIGHT};
+use crate::bar::{self, Bar, Look, Said};
+use crate::brain::{room_gap, Brain, Event, Kind, Mode, Platform, Rng, Room, Tune, HEIGHT};
 use crate::crowd::{Crew, Frame, MAX_BUDDIES, UNLEASHED_BUDDIES};
 use crate::gpu::{Driver, Gpu};
 use crate::ipc::{self, Request};
 use crate::menu::{self, Action, Flags, Marquee, Outcome, Wheel};
 use crate::props::Props;
 use crate::scene::Scene;
+use crate::screens::{self, Monitor};
 use crate::settings::{self, Member, Settings};
 use crate::sound::{self, Cue};
 use crate::sprites;
@@ -198,6 +199,8 @@ struct App {
     scale: f64,
     ui: f64,
     bounds: (f64, f64, f64, f64),
+    monitors: Vec<Monitor>,
+    rooms: Vec<Room>,            // where buddies may go
     platforms: Vec<Platform>,
     next_id: u32,
     rng: Rng,
@@ -413,13 +416,19 @@ impl App {
             self.platforms = vec![Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }];
             return;
         };
-        let own = [screen.overlay.0 as isize, screen.grab.0 as isize, screen.menu.0 as isize, screen.select.0 as isize, self.bar.as_ref().map_or(0, |b| b.hwnd().0 as isize)];
-        let floors: Vec<(f64, f64, f64)> = win::floors().into_iter().map(|f| ((f.0 as f64).max(l), (f.1 as f64).min(r), f.2 as f64)).collect();
+        let own = self.own_windows(screen);
+        // Asked again every time, because a taskbar can move or hide.
+        let mut now = screens::quick();
+        for m in &mut now { if let Some(known) = self.monitors.iter().find(|k| k.area == m.area) { m.id.clone_from(&known.id); } }
+        let floors: Vec<(f64, f64, f64)> = screens::floors(&screens::open(&now, &self.settings.closed_screens)).into_iter().map(|f| ((f.0 as f64).max(l), (f.1 as f64).min(r), f.2 as f64)).collect();
         let mut list: Vec<Platform> = floors.iter().enumerate().map(|(i, f)| Platform { key: i as i64, x1: f.0, x2: f.1, y: f.2, kind: Kind::Floor }).collect();
         if list.is_empty() { list.push(Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }); }
         let wide = 40.0 * self.unit_for(self.scale);
-        for e in win::window_edges(own, (t + 70.0 * self.ui) as i32, b as i32) {
-            let (x1, x2) = ((e.left as f64).max(l), (e.right as f64).min(r));
+        for e in win::window_edges(&own, (t + 70.0 * self.ui) as i32, b as i32) {
+            // Only the part in an area they may use, and with room above it to stand.
+            let y = e.top as f64;
+            let part = |r: &Room| ((e.left as f64).max(r.0), (e.right as f64).min(r.2));
+            let Some((x1, x2)) = self.rooms.iter().filter(|r| y >= r.1 + 70.0 * self.ui && y <= r.3).map(part).max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0))) else { continue };
             // The taskbar's top edge is the floor: one surface, or buddies on each would overlap.
             if e.taskbar && floors.iter().any(|f| f.0 < x2 && x1 < f.1 && (e.top as f64 - f.2).abs() <= 6.0 * self.ui) { continue; }
             if x2 - x1 >= wide {
@@ -436,6 +445,23 @@ impl App {
                     if hit != 0 && !own.contains(&hit) && hit != p.key as isize { b.drop_off(); }
                 }
             }
+        }
+    }
+
+    fn own_windows(&self, s: &Screen) -> [isize; 6] {
+        let (bar, plate) = self.bar.as_ref().map_or((0, 0), |b| (b.hwnd().0 as isize, b.plate().0 as isize));
+        [s.overlay.0 as isize, s.grab.0 as isize, s.menu.0 as isize, s.select.0 as isize, bar, plate]
+    }
+
+    /// Works out where buddies may go. Anyone standing somewhere they shouldn't drops in on an open monitor.
+    fn refresh_rooms(&mut self) {
+        if self.screen.is_none() { return; }
+        self.rooms = screens::rooms(&self.monitors, &self.settings.closed_screens);
+        if self.rooms.is_empty() { self.rooms.push(self.bounds); }
+        self.crew.world.rooms.clone_from(&self.rooms);
+        self.next_platforms = 0.0;
+        for b in &mut self.crew.brains {
+            if b.started && !self.rooms.iter().any(|r| room_gap(r, b.x, b.y) < 1.0) { b.drop_in(&self.rooms); }
         }
     }
 
@@ -841,7 +867,7 @@ impl App {
             if let Some(o) = self.index_of(old) { let _ = self.crew.brains[o].act("idle"); }
         }
         match &mut self.bar {
-            Some(b) => b.buddy = id,
+            Some(b) => { if b.buddy != id { b.said = None; } b.buddy = id; }
             None => {
                 let c = win::cursor();
                 match Bar::new(self.ui, id, self.settings.ai_spot, win::work_area_at(c.0, c.1), &std::mem::take(&mut self.draft)) {
@@ -855,7 +881,8 @@ impl App {
             // On another monitor you'd miss the answer, so he comes over.
             let (l, _, r, floor) = b.area();
             let x = self.crew.brains[i].x;
-            if x < l as f64 || x > r as f64 { let _ = self.crew.brains[i].command("leap", &json!({"x": (l + r) / 2, "y": floor}), &self.crew.world); }
+            let reachable = self.rooms.iter().any(|a| room_gap(a, ((l + r) / 2) as f64, floor as f64) < 1.0);
+            if reachable && (x < l as f64 || x > r as f64) { let _ = self.crew.brains[i].command("leap", &json!({"x": (l + r) / 2, "y": floor}), &self.crew.world); }
         }
         self.attend(id);
         let s = &self.settings;
@@ -887,6 +914,7 @@ impl App {
         if text.is_empty() { return; }
         b.set_text("");
         b.waiting = Some(Instant::now());
+        b.said = Some(Said { asked: text.clone(), reply: None });
         let buddy = b.buddy;
         let Some(i) = self.index_of(buddy) else { return };
         self.attend(buddy);
@@ -920,7 +948,15 @@ impl App {
                 },
                 bar::Input::Changed | bar::Input::Focus(true) => self.attend(id),
                 bar::Input::Focus(false) => {}
+                bar::Input::Idea(i) => {
+                    let draft = b.text();
+                    b.set_text(bar::IDEAS[i]);
+                    b.focus();
+                    self.send_message();
+                    if let Some(b) = self.bar.as_mut().filter(|b| b.text().is_empty()) { b.set_text(&draft); }      // what was half typed is still there
+                }
                 bar::Input::Escape if b.waiting.take().is_some() => {
+                    b.said = None;
                     self.ai.cancel();
                     if let Some(i) = self.index_of(id) { let _ = self.crew.brains[i].act("idle"); }
                 }
@@ -930,7 +966,7 @@ impl App {
         if self.index_of(id).is_none() {      // he was removed: someone else can listen
             self.ai.cancel();
             match self.crew.brains.first().map(|b| b.id) {
-                Some(next) => { if let Some(b) = &mut self.bar { b.waiting = None; b.buddy = next; } self.attend(next); }
+                Some(next) => { if let Some(b) = &mut self.bar { b.waiting = None; b.said = None; b.buddy = next; } self.attend(next); }
                 None => self.close_bar(true),
             }
             return;
@@ -951,16 +987,12 @@ impl App {
         let name = settings::clean_name(&buddy.name);
         let who = if name.is_empty() { "your buddy" } else { &name };
         let model = ai::choose(&self.ai.servers, &self.settings.ai_model).map_or("", |m| m.1);
-        let c = sprites::tint_rgb(&buddy.tint);
-        let part = |v: f32| (v * 255.0).round() as u32;
-        let footer = match b.waiting.map(|t| t.elapsed().as_secs()) {
-            Some(s) if s >= 8 => "Waking the model up, this can take a minute. Esc to stop".to_string(),
-            Some(_) => "Thinking... Esc to stop".to_string(),
-            None if b.voice => "Listening. Pause to send".to_string(),
-            None => [if name.is_empty() { None } else { Some(name.as_str()) }, (!model.is_empty()).then_some(model), Some("Enter to send, Esc to close")].into_iter().flatten().collect::<Vec<_>>().join("  \u{b7}  "),
-        };
-        b.show(Look { hint: format!("Say something to {who}"), footer, face: if skin.custom { skin.color } else { part(c[0]) << 16 | part(c[1]) << 8 | part(c[2]) }, live: b.voice && b.waiting.is_none() });
-        b.step(cursor);
+        let hint = if b.waiting.is_some() { "Thinking... Esc to stop".to_string() }
+            else if b.voice { "Listening. Pause to send".to_string() }
+            else if ai::runs_online(model) { format!("Ask {who} anything. This model runs online") }
+            else { format!("Ask {who} anything") };
+        let c = if skin.custom { sprites::rgb(skin.color) } else { sprites::tint_rgb(&buddy.tint) };
+        b.update(Look { hint, coat: [c[0], c[1], c[2], 1.0], frame: sprites::pose(buddy.mode, buddy.sub, buddy.clock, buddy.looking) }, cursor);
     }
 
     /// The model answered: say it, remember it, and do the trick if there was one.
@@ -968,6 +1000,10 @@ impl App {
         if let Some(b) = self.bar.as_mut().filter(|b| b.buddy == buddy) {
             b.waiting = None;
             if result.is_err() && !b.voice && b.text().is_empty() { b.set_text(&asked); }      // ready to try again
+            b.said = Some(Said { asked: asked.clone(), reply: Some(match &result {
+                Ok(r) => bar::Reply { text: r.text.clone(), trick: r.trick.map(|t| t.label()).unwrap_or_default(), failed: false },
+                Err(problem) => bar::Reply { text: problem.clone(), trick: String::new(), failed: true },
+            }) });
         }
         if self.bar.is_some() { self.attend(buddy); }
         let Some(i) = self.index_of(buddy) else { return };
@@ -1024,9 +1060,10 @@ impl App {
         st.keep_on_top(st.focused() && self.wheel.is_none() && self.marquee.is_none());
         // The model list stays fresh while its page is open, so there's no button to press after installing one.
         if st.page() == studio::AI && self.settings.ai && self.ai.looked.map_or(true, |t| t.elapsed() > LOOK_AGAIN) { self.ai.look(&self.settings.ai_address); }
-        let address = self.settings.ai_address.clone();
-        let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains, &self.ai);
+        let (address, closed) = (self.settings.ai_address.clone(), self.settings.closed_screens.clone());
+        let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains, &self.ai, &self.monitors);
         if self.settings.ai_address != address { self.ai.forget(); }
+        if self.settings.closed_screens != closed { self.refresh_rooms(); }
         if !self.settings.ai && (self.bar.is_some() || self.ai.busy()) {
             self.ai.cancel();
             self.close_bar(false);
@@ -1159,7 +1196,8 @@ impl App {
         let c = win::cursor();
         let n = self.crew.brains.len();
         let gap = 18.0 * self.unit_for(self.scale);
-        let (l, r) = (self.bounds.0 + 20.0, self.bounds.2 - 20.0);
+        let room = self.crew.world.room(c.0 as f64, c.1 as f64);
+        let (l, r) = (room.0 + 20.0, room.2 - 20.0);
         for k in 0..n {
             let x = (c.0 as f64 + (k as f64 - (n as f64 - 1.0) / 2.0) * gap).clamp(l, r);
             let _ = self.crew.brains[k].command("leap", &json!({"x": x, "y": c.1}), &self.crew.world);
@@ -1250,7 +1288,7 @@ impl App {
         let mut ground = self.platforms.clone();
         ground.extend(self.props.platforms());
         let surfaces = ground.clone();
-        let frame = Frame { ground, cursor, bounds: self.bounds, key_presses: self.key_presses, idle_s: idle, hour: local_hour(), _marker: Default::default() };
+        let frame = Frame { ground, cursor, rooms: &self.rooms, key_presses: self.key_presses, idle_s: idle, hour: local_hour() };
         self.crew.step(now, STEP, frame);
         self.key_presses = 0;
         self.speak_bubbles(now);
@@ -1323,7 +1361,8 @@ impl App {
     fn display_changed(&mut self) {
         let b = win::virtual_screen();
         self.bounds = (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64);
-        self.next_platforms = 0.0;
+        self.monitors = screens::named();
+        self.refresh_rooms();
         self.close_menu();
         self.end_select(true);
         if let Some(b) = &mut self.bar {
@@ -1411,10 +1450,13 @@ pub fn run(opt: Options) -> i32 {
         inbox, running: true, crew: Crew::new(seed), props: Props::default(), screen, settings, settings_path,
         max_buddies: opt.max_buddies.clamp(1, MAX_BUDDIES), base_max: opt.max_buddies.clamp(1, MAX_BUDDIES),
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
-        bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
+        bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), monitors: Vec::new(), rooms: Vec::new(), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
         now: 0.0, next_platforms: 0.0, next_keys: 0.0, key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
         pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, draft: String::new(), attention: 0.0, speak_soon: false, before_bar: HWND::default(), talks: HashMap::new(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
+    app.rooms = vec![app.bounds];
+    if app.screen.is_some() { app.monitors = screens::named(); }
+    app.refresh_rooms();
     app.apply_settings();
     if app.remember_crew { win::repair_startup(); }
     app.restore_crew();
@@ -1456,8 +1498,8 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool, softwar
         if app.screen.is_some() && t >= next_busy {
             next_busy = t + 1.0;
             app.note_crew();
-            let own = app.screen.as_ref().map_or([0; 5], |s| [s.overlay.0 as isize, s.grab.0 as isize, s.menu.0 as isize, s.select.0 as isize, app.bar.as_ref().map_or(0, |b| b.hwnd().0 as isize)]);
-            let hide = app.user_hidden || (bench.is_none() && win::busy_fullscreen(own));
+            let own = app.screen.as_ref().map_or([0; 6], |s| app.own_windows(s));
+            let hide = app.user_hidden || (bench.is_none() && win::busy_fullscreen(&own));
             app.set_hidden(hide);
         }
         if app.hidden {              // a fullscreen game is running: use nothing, but still answer Claude

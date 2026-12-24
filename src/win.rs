@@ -5,7 +5,7 @@ use std::mem::size_of;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -18,33 +18,6 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
         let (l, t) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         (l, t, l + GetSystemMetrics(SM_CXVIRTUALSCREEN), t + GetSystemMetrics(SM_CYVIRTUALSCREEN))
     }
-}
-
-unsafe extern "system" fn add_monitor(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
-    let list = &mut *(list.0 as *mut Vec<(i32, i32, i32)>);
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if GetMonitorInfoW(monitor, &mut info).as_bool() { list.push((info.rcWork.left, info.rcWork.right, info.rcWork.bottom)); }
-    TRUE
-}
-
-/// The floor of every monitor as (left, right, y), right above a visible taskbar.
-pub fn floors() -> Vec<(i32, i32, i32)> {
-    let mut list: Vec<(i32, i32, i32)> = Vec::new();
-    unsafe { let _ = EnumDisplayMonitors(HDC::default(), None, Some(add_monitor), LPARAM(&mut list as *mut _ as isize)); }
-    merge_floors(list)
-}
-
-/// Side-by-side monitors at the same height share one floor, so buddies walk straight across.
-fn merge_floors(mut list: Vec<(i32, i32, i32)>) -> Vec<(i32, i32, i32)> {
-    list.sort_unstable();
-    let mut out: Vec<(i32, i32, i32)> = Vec::new();
-    for f in list {
-        match out.iter_mut().find(|o| o.2 == f.2 && o.1 == f.0) {
-            Some(o) => o.1 = f.1,
-            None => out.push(f),
-        }
-    }
-    out
 }
 
 pub fn cursor() -> (i32, i32) {
@@ -73,7 +46,7 @@ pub fn last_input() -> (u32, f64) {
 
 /// A fullscreen game, video or presentation is running, so the buddies should get out of the way.
 /// (QUNS_BUSY isn't used: our own screen-sized topmost overlay would count as that.)
-pub fn busy_fullscreen(own: [isize; 5]) -> bool {
+pub fn busy_fullscreen(own: &[isize]) -> bool {
     unsafe {
         if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE) { return true; }
         let hwnd = GetForegroundWindow();
@@ -145,7 +118,7 @@ pub fn covered_at(hwnd: HWND, x: i32, y: i32) -> bool {
 
 pub struct Edge { pub hwnd: isize, pub left: i32, pub top: i32, pub right: i32, pub taskbar: bool }
 
-struct Search { own: [isize; 5], min_top: i32, max_bottom: i32, found: Vec<Edge> }
+struct Search<'a> { own: &'a [isize], min_top: i32, max_bottom: i32, found: Vec<Edge> }
 
 unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
     let s = &mut *(lparam.0 as *mut Search);
@@ -164,7 +137,7 @@ unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::Win32::F
 }
 
 /// Top edges a buddy can stand on, for taskbars and app windows.
-pub fn window_edges(own: [isize; 5], min_top: i32, max_bottom: i32) -> Vec<Edge> {
+pub fn window_edges(own: &[isize], min_top: i32, max_bottom: i32) -> Vec<Edge> {
     let mut search = Search { own, min_top, max_bottom, found: Vec::new() };
     unsafe { let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize)); }
     search.found
@@ -317,17 +290,11 @@ pub fn add_hotkeys(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_path, merge_floors};
+    use super::command_path;
 
     #[test]
     fn startup_commands_give_back_their_path() {
         assert_eq!(command_path("\"C:\\My apps\\deskling.exe\" --background"), "C:\\My apps\\deskling.exe");
         assert_eq!(command_path("C:\\deskling.exe"), "C:\\deskling.exe");
-    }
-
-    #[test]
-    fn matching_neighbours_share_a_floor_and_others_keep_their_own() {
-        assert_eq!(merge_floors(vec![(1920, 3840, 1032), (0, 1920, 1032)]), [(0, 3840, 1032)]);
-        assert_eq!(merge_floors(vec![(0, 1920, 1032), (1920, 3200, 984)]), [(0, 1920, 1032), (1920, 3200, 984)]);
     }
 }
