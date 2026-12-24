@@ -116,6 +116,54 @@ pub fn covered_at(hwnd: HWND, x: i32, y: i32) -> bool {
     false
 }
 
+/// Is this point on the taskbar, or on something that belongs to it, like a window preview or a tray flyout?
+/// Buddies often stand right there, and an auto-hidden taskbar slides up over them, so clicks have to go to it.
+pub fn shell_at(x: i32, y: i32) -> bool {
+    unsafe {
+        let mut shell = 0u32;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
+        if shell == 0 { return false; }
+        let mut next = GetTopWindow(None);
+        while let Ok(w) = next {
+            if w.0.is_null() { break; }
+            next = GetWindow(w, GW_HWNDNEXT);
+            let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+            if style & WS_EX_TOPMOST.0 == 0 { break; }        // below here are only normal windows
+            if !IsWindowVisible(w).as_bool() || style & WS_EX_TRANSPARENT.0 != 0 { continue; }
+            let mut r = RECT::default();
+            if GetWindowRect(w, &mut r).is_err() || x < r.left || x >= r.right || y < r.top || y >= r.bottom { continue; }
+            if class_name(w).starts_with("Deskling") || cloaked(w) { continue; }
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(w, Some(&mut owner));
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info);
+            let m = info.rcMonitor;
+            // Explorer also keeps screen-sized helper windows around, and those don't take clicks.
+            let huge = (r.right - r.left) as i64 * (r.bottom - r.top) as i64 * 2 > (m.right - m.left) as i64 * (m.bottom - m.top) as i64;
+            if owner == shell { if huge { continue; } return true; }
+            return false;
+        }
+    }
+    false
+}
+
+/// Where the taskbars are right now. Quick enough to ask many times a second.
+pub fn taskbars() -> [i32; 4] {
+    let mut tops = [0; 4];
+    let mut n = 0;
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut after = HWND::default();
+        while let Ok(bar) = unsafe { FindWindowExW(None, after, class, None) } {
+            if bar.0.is_null() || n == tops.len() { break; }
+            after = bar;
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(bar, &mut r) }.is_ok() { tops[n] = r.top; }
+            n += 1;
+        }
+    }
+    tops
+}
+
 pub struct Edge { pub hwnd: isize, pub left: i32, pub top: i32, pub right: i32, pub taskbar: bool }
 
 struct Search<'a> { own: &'a [isize], min_top: i32, max_bottom: i32, found: Vec<Edge> }
@@ -290,7 +338,21 @@ pub fn add_hotkeys(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::command_path;
+    use super::*;
+
+    /// Looks at the real taskbar of whoever runs it, so it only runs when asked: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_taskbar_gets_its_clicks() {
+        let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap();
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(bar, &mut r) }.unwrap();
+        let m = virtual_screen();
+        let y = r.top.max(m.1).min(m.3 - 1);
+        println!("taskbar {r:?}");
+        assert!(shell_at((r.left + r.right) / 2, y + 1), "over the taskbar, even when it's tucked away");
+        assert!(!shell_at((r.left + r.right) / 2, (r.top - 500).max(m.1 + 5)), "not over the middle of the screen");
+    }
 
     #[test]
     fn startup_commands_give_back_their_path() {

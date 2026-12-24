@@ -207,6 +207,7 @@ struct App {
     now: f64,
     next_platforms: f64,
     next_keys: f64,
+    taskbars: [i32; 4],
     key_presses: u32,
     last_tick: u32,
     last_key_cursor: (i32, i32),
@@ -435,6 +436,7 @@ impl App {
                 list.push(Platform { key: e.hwnd as i64, x1, x2, y: e.top as f64, kind: if e.taskbar { Kind::Taskbar } else { Kind::Window } });
             }
         }
+        for bar in list.iter().filter(|p| p.kind == Kind::Taskbar) { for b in &mut self.crew.brains { b.lift(*bar); } }
         self.platforms = list;
         if let Some(st) = &self.studio { st.raise(); }   // only while it's the active window
         if let Some(b) = &self.bar { b.raise(); }
@@ -562,6 +564,7 @@ impl App {
                 (cx - b.x).abs() <= sprites::W as f64 * b.unit / 2.0 + margin && b.y - sprites::H as f64 * b.unit - margin <= cy && cy <= b.y + margin
             });
         }
+        if s.grab_lock.is_none() && target.is_some() && win::shell_at(cx as i32, cy as i32) { target = None; }
         s.grab_id = target.map(|b| b.id);
         let wanted = target.map(|b| {
             let (w, h) = ((sprites::W as f64 * b.unit).round(), (sprites::H as f64 * b.unit).round());
@@ -1261,7 +1264,11 @@ impl App {
         self.drain();
         if now >= self.next_keys {
             self.next_keys = now + KEYS_EVERY;
-            if self.screen.is_some() && self.settings.type_along { self.poll_typing(); }
+            if self.screen.is_some() {
+                if self.settings.type_along { self.poll_typing(); }
+                let bars = win::taskbars();
+                if bars != self.taskbars { self.taskbars = bars; self.next_platforms = 0.0; }      // one is sliding in or out
+            }
         }
         if now >= self.next_platforms {
             self.next_platforms = now + PLATFORM_EVERY;
@@ -1451,7 +1458,7 @@ pub fn run(opt: Options) -> i32 {
         max_buddies: opt.max_buddies.clamp(1, MAX_BUDDIES), base_max: opt.max_buddies.clamp(1, MAX_BUDDIES),
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
         bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), monitors: Vec::new(), rooms: Vec::new(), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
-        now: 0.0, next_platforms: 0.0, next_keys: 0.0, key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
+        now: 0.0, next_platforms: 0.0, next_keys: 0.0, taskbars: [0; 4], key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
         pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, draft: String::new(), attention: 0.0, speak_soon: false, before_bar: HWND::default(), talks: HashMap::new(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
     app.rooms = vec![app.bounds];

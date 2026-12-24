@@ -550,6 +550,14 @@ impl Brain {
         if self.mode.standing() { self.start_fall(0.0); }
     }
 
+    /// A hidden taskbar slid up where he stands, so he rides up on it instead of covering the icons.
+    pub fn lift(&mut self, p: Platform) {
+        if self.mode.standing() && self.plat.is_some_and(|q| q.kind == Kind::Floor && q.y > p.y) && p.x1 <= self.x && self.x <= p.x2 {
+            self.plat = Some(p);
+            self.y = p.y;
+        }
+    }
+
     pub fn resize(&mut self, unit: f64) {
         self.unit = clamp(unit, 1.0, 2000.0);
         if self.mode.standing() { self.events.push(Event::Impact { power: 0.3, x: self.x, y: self.y, wall: false }); }
@@ -1796,6 +1804,25 @@ mod tests {
         let mut c = Clock::new(vec![floor(), Platform { key: 42, x1: 0.0, x2: 1920.0, y: 500.0, kind: Kind::Window }]);
         c.run(&mut b, 2.0, 0);
         assert_eq!(b.plat.unwrap().key, 42);
+    }
+
+    #[test]
+    fn a_taskbar_sliding_up_carries_him_and_lets_him_down_again() {
+        let (mut b, mut c) = landed();
+        let bar = |y| Platform { key: 7, x1: 0.0, x2: 1920.0, y, kind: Kind::Taskbar };
+        for y in [1030.0, 1010.0, 992.0] {
+            c.w = World::new(vec![floor(), bar(y)]);
+            b.lift(bar(y));
+            c.run(&mut b, DT * 1.01, 0);
+            assert_eq!((b.plat.unwrap().key, b.y), (7, y));
+        }
+        c.w = World::new(vec![floor()]);
+        c.run(&mut b, 1.0, 0);
+        c.settle(&mut b);
+        assert_eq!(b.y, 1040.0);
+        b.grab(b.x, b.y);
+        b.lift(bar(992.0));
+        assert_ne!(b.plat.map(|p| p.key), Some(7), "not while you're holding him");
     }
 
     #[test]
