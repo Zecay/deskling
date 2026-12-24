@@ -31,8 +31,8 @@ pub fn tools() -> Value {
         tool("turtle", "Draw with a Logo program: fd bk rt lt seth pu pd goto x y, color c, width w, arc deg r, circle r, repeat n [..]; :i = repeat counter, e.g. repeat 36 [fd :i*5 rt 100]. Starts at x,y (default above him), heading east.",
              json!({"prog": text, "x": num, "y": num, "color": text, "width": num, "ttl": num}), &["prog"], true),
         tool("fx", "Screen effect at x,y (default: him).", json!({"kind": {"type": "string", "enum": FX}, "x": num, "y": num}), &["kind"], true),
-        tool("crew", "Add buddies (max 200; color: orange blue green purple pink yellow teal red white black), remove an id or 'all' extras, or set size 1-12 (default 4) for id or all.",
-             json!({"add": num, "color": text, "remove": {"type": ["integer", "string"]}, "size": num}), &[], true),
+        tool("crew", "Add buddies (max 200; color: orange blue green purple pink yellow teal red white black), remove an id or 'all' extras, set size 1-12 for id or all, or give one a nametag with name (empty clears it).",
+             json!({"add": num, "color": text, "remove": {"type": ["integer", "string"]}, "size": num, "name": text}), &[], true),
         tool("status", "Buddies (id, mode, position), cursor and screen size. id param on other tools picks a buddy or 'all'; default is the first.", json!({}), &[], false),
     ])
 }

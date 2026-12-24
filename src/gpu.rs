@@ -32,7 +32,12 @@ pub type Color = [f32; 4];
 fn d2c(c: Color) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }
 pub fn pt(x: f32, y: f32) -> D2D_POINT_2F { D2D_POINT_2F { x, y } }
 
+/// Which graphics driver to draw with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Driver { Auto, Hardware, Software }
+
 pub struct Gpu {
+    pub software: bool,          // drawing without a real GPU
     pub width: u32,
     pub height: u32,
     pub present_ms: std::cell::Cell<f32>,
@@ -72,6 +77,7 @@ pub struct Gpu {
     pub zzz_font: IDWriteTextFormat,
     pub boom_font: IDWriteTextFormat,
     pub menu_font: IDWriteTextFormat,
+    pub tag_font: IDWriteTextFormat,
 }
 
 unsafe fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -119,13 +125,18 @@ unsafe fn text_format(f: &IDWriteFactory, family: &str, weight: DWRITE_FONT_WEIG
 }
 
 impl Gpu {
-    pub fn new(hwnd: HWND, width: u32, height: u32, ui: f32, software: bool) -> Result<Self> {
+    pub fn new(hwnd: HWND, width: u32, height: u32, ui: f32, driver: Driver) -> Result<Self> {
         unsafe {
             let (mut device, mut context) = (None, None);
             let mut make = |driver| D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                                       Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context));
             // PCs and virtual machines without a usable GPU fall back to Windows' software renderer.
-            if software || make(D3D_DRIVER_TYPE_HARDWARE).is_err() { make(D3D_DRIVER_TYPE_WARP)?; }
+            let hardware = if driver == Driver::Software { false } else {
+                let made = make(D3D_DRIVER_TYPE_HARDWARE);
+                if driver == Driver::Hardware { made.clone()?; }
+                made.is_ok()
+            };
+            if !hardware { make(D3D_DRIVER_TYPE_WARP)?; }
             let device: ID3D11Device = device.unwrap();
             let context: ID3D11DeviceContext = context.unwrap();
             let dxgi: IDXGIDevice = device.cast()?;
@@ -214,6 +225,7 @@ impl Gpu {
             let zzz_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 16.0 * ui)?;
             let boom_font = text_format(&dwrite, "Impact", DWRITE_FONT_WEIGHT_NORMAL, 48.0 * ui)?;
             let menu_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0 * ui)?;
+            let tag_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5 * ui)?;
             for f in [&glyph_font, &zzz_font, &boom_font, &menu_font] {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -221,16 +233,16 @@ impl Gpu {
 
             let context1 = context.cast::<ID3D11DeviceContext1>().ok();
             let mut gpu = Gpu {
-                width, height, present_ms: std::cell::Cell::new(0.0), frame: (0, 0, width as i32, height as i32), device, context, swap, dcomp, _target: target, root: visual, tiles: Vec::new(), shown: Vec::new(), context1, rtv: None, sprite_vs, sprite_ps,
+                software: !hardware, width, height, present_ms: std::cell::Cell::new(0.0), frame: (0, 0, width as i32, height as i32), device, context, swap, dcomp, _target: target, root: visual, tiles: Vec::new(), shown: Vec::new(), context1, rtv: None, sprite_vs, sprite_ps,
                 shadow_vs, shadow_ps, glow_vs, glow_ps, glow_view: glow_view.unwrap(), sampler: sampler.unwrap(), instances, instance_view, atlas_view: atlas_view.unwrap(), constants: constants.unwrap(),
                 blend: blend.unwrap(), raster: raster.unwrap(), capacity, factory, d2d, brush, round, dwrite,
-                bubble_font, glyph_font, zzz_font, boom_font, menu_font,
+                bubble_font, glyph_font, zzz_font, boom_font, menu_font, tag_font,
             };
             gpu.bind_targets()?;
             // Windows loads a font the first time it's drawn, which can freeze a frame, so do that now.
             gpu.clear();
             gpu.begin();
-            for font in [&gpu.bubble_font, &gpu.glyph_font, &gpu.zzz_font, &gpu.boom_font, &gpu.menu_font] {
+            for font in [&gpu.bubble_font, &gpu.glyph_font, &gpu.zzz_font, &gpu.boom_font, &gpu.menu_font, &gpu.tag_font] {
                 gpu.text("Az09!?♪♫✦↻★➤♥☾✎▬✕✸♨☂●❄☻▲▼◎⚙✉⌨‖◌✖‹", font, 200.0, 200.0, [0.0, 0.0, 0.0, 0.01]);
             }
             if let Ok(f) = gpu.handwriting(28.0) { gpu.text("Az09", &f, 200.0, 200.0, [0.0, 0.0, 0.0, 0.01]); }

@@ -31,6 +31,7 @@ const TAG_GRACE: f64 = 0.8;
 pub const MAX_THROW: f64 = 900.0;
 const CEILING_KEY: i64 = i64::MIN;
 const AIR_GAIN: f64 = 1.5;        // how strongly negative friction speeds him up in flight
+const MAX_GAIN: f64 = 40.0;       // keeps one step's speed-up finite, however extreme the friction
 const BOUNCE: f64 = 0.55;
 const WALL_BOUNCE: f64 = 0.7;
 const BOUNCE_MIN: f64 = 70.0;
@@ -260,6 +261,7 @@ pub struct Brain {
     pub tune: Tune,
     pub id: u32,
     pub tint: String,
+    pub name: String,
     pub ui: f64,
     pub unit: f64,
     pub rng: Rng,
@@ -349,7 +351,7 @@ fn action_name(v: Option<&Value>) -> Option<&'static str> {
 impl Brain {
     pub fn new(unit: f64, seed: u64, id: u32, tint: &str, ui: f64) -> Self {
         Brain {
-            tune: Tune::default(), id, tint: tint.into(), ui, unit, rng: Rng::new(seed), now: 0.0, started: false, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0,
+            tune: Tune::default(), id, tint: tint.into(), name: String::new(), ui, unit, rng: Rng::new(seed), now: 0.0, started: false, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0,
             angle: 0.0, spin: 0.0, facing: 1, mode: Mode::Fall, sub: "", timer: 0.0, clock: 0.0, plat: None, goal: None,
             hop: None, bouncy: false, can_crash: false, air_drag: 3.0, flight_peak: 0.0, grip: (0.0, 0.0), samples: Vec::new(), held_since: 0.0,
             held_quipped: false, pokes: Vec::new(), next_pet: 0.0, chase_until: 0.0, chase_who: None, tag_rounds: 0,
@@ -469,6 +471,7 @@ impl Brain {
     pub fn update(&mut self, now: f64, dt: f64, w: &World) {
         self.now = now;
         self.tune = w.tune;
+        self.recover(w);
         if !Arc::ptr_eq(&self.speech, &w.speech) { self.speech = w.speech.clone(); }
         if self.mode != Mode::Sleep && self.pending != Some("sleep") {
             self.deep = false;
@@ -810,7 +813,7 @@ impl Brain {
         self.slid += dt;
         let f = self.tune.friction;
         if f < 0.0 && self.slid <= MAX_GLIDE {
-            let gain = (-f * AIR_GAIN * dt).exp();
+            let gain = (-f * AIR_GAIN * dt).min(MAX_GAIN).exp();
             self.vx *= gain;
             self.vy *= gain;
         } else {
@@ -825,7 +828,7 @@ impl Brain {
         self.x += self.vx * dt;
         self.angle = (self.angle + self.spin * dt).rem_euclid(360.0);
         if self.bouncy { self.flight_peak = self.flight_peak.max(self.vx.hypot(self.vy) / u); }
-        self.walls(w);
+        self.walls(dt, w);
         if self.tune.gravity < 0.0 && self.vy == 0.0 && self.y <= w.bounds.1 + HEIGHT * u {
             self.plat = Some(self.ceiling(w));
             self.angle = 0.0;
@@ -852,7 +855,7 @@ impl Brain {
         };
         self.y = p.y;
         let impact = self.vy / u;
-        let limit = if self.bouncy { BOUNCE_MIN } else { HARD_LANDING };
+        let limit = if self.bouncy { BOUNCE_MIN } else { HARD_LANDING }.max(self.resting_speed(dt));
         self.events.push(Event::Impact { power: clamp(impact / MAX_THROW, 0.0, 1.0), x: self.x, y: self.y, wall: false });
         if impact > limit {
             self.vy = -self.vy * (BOUNCE * self.tune.bounce).min(if self.tune.wild || self.tune.bounce > 1.6 { 1.0 } else { 0.92 });
@@ -879,6 +882,21 @@ impl Brain {
         self.settle();
     }
 
+    /// The physics numbers can be anything the user typed. If they ever break the maths, he starts over mid-screen.
+    fn recover(&mut self, w: &World) {
+        if [self.x, self.y, self.vx, self.vy, self.angle, self.spin].iter().all(|v| v.is_finite()) { return; }
+        self.x = (w.bounds.0 + w.bounds.2) / 2.0;
+        self.y = w.bounds.1 + HEIGHT * self.unit;
+        self.angle = 0.0;
+        self.spin = 0.0;
+        self.hop = None;
+        self.goal = None;
+        self.start_fall(0.0);
+    }
+
+    /// Speed gained from gravity in one step. Anything slower than this is resting, not bouncing.
+    fn resting_speed(&self, dt: f64) -> f64 { GRAVITY * self.tune.gravity.abs() * dt * 1.01 }
+
     /// Fell somewhere no monitor shows: put him on the nearest floor.
     fn rescue(&mut self, w: &World) {
         let gap = |p: &Platform, x: f64| if x < p.x1 { p.x1 - x } else if x > p.x2 { x - p.x2 } else { 0.0 };
@@ -901,7 +919,7 @@ impl Brain {
         1.0 - self.tune.friction * self.glide
     }
 
-    fn walls(&mut self, w: &World) {
+    fn walls(&mut self, dt: f64, w: &World) {
         let u = self.unit;
         let (l, t, r, _) = w.bounds;
         let (lo, hi) = (l + HALF_W * u, r - HALF_W * u);
@@ -917,7 +935,7 @@ impl Brain {
             self.y = t + HEIGHT * u;
             if self.tune.gravity < 0.0 {
                 // Gravity points up, so the top of the screen is his floor: same landing rules.
-                if !self.bouncy || -self.vy / u < BOUNCE_MIN {
+                if !self.bouncy || -self.vy / u < BOUNCE_MIN.max(self.resting_speed(dt)) {
                     self.vy = 0.0;
                     self.spin = 0.0;
                 } else {
@@ -942,7 +960,7 @@ impl Brain {
         self.slid += dt;
         let grip = if self.slid > MAX_GLIDE { SLIDE_FRICTION } else { SLIDE_FRICTION * self.tune.friction };
         let top = self.tune.max_speed * u;
-        self.vx = clamp(self.vx * (-grip * dt).exp(), -top, top);
+        self.vx = clamp(self.vx * (-grip * dt).min(MAX_GAIN).exp(), -top, top);
         let (l, _, r, _) = w.bounds;
         if !(l + HALF_W * u <= self.x && self.x <= r - HALF_W * u) {
             self.x = clamp(self.x, l + HALF_W * u, r - HALF_W * u);
@@ -1675,7 +1693,7 @@ impl Brain {
     pub fn status(&self) -> Value {
         let mode = if self.mode == Mode::Act { self.sub } else { self.mode.name() };
         json!({"id": self.id, "mode": mode, "on": self.plat.map_or("air", |p| p.kind.name()),
-               "x": self.x.round() as i64, "y": self.y.round() as i64, "tint": self.tint})
+               "x": self.x.round() as i64, "y": self.y.round() as i64, "tint": self.tint, "name": self.name})
     }
 }
 

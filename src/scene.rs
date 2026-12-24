@@ -5,14 +5,14 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1PathGeometry};
-use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, IDWriteTextLayout};
 
 use crate::brain::{Brain, Event, InkStyle, Mode, Rng};
 use crate::gpu::{pt, Color, Gpu, Instance};
 use crate::menu::{self, Marquee, Wheel};
 use crate::props::{Prop, PropEvent, Props};
 use crate::region::{Fit, Mask};
-use crate::settings::Skin;
+use crate::settings::{clean_name, Skin};
 use crate::shapes;
 use crate::sprites;
 use crate::wear::{self, Slot, Wear};
@@ -85,13 +85,21 @@ struct Blast { bits: Vec<Bit>, end: f64, floor: f32 }
 
 struct View {
     sq: f64, sq_v: f64, prev_mode: Mode, blast: Option<Blast>, bubble: Option<Bubble>, bubble_id: u64, next_zzz: f64,
-    last: (f64, f64), cur: (f64, f64),
+    last: (f64, f64), cur: (f64, f64), name: String, tag: Option<Tag>,
 }
+
+/// A name, measured once and reused until it changes.
+struct Tag { text: IDWriteTextLayout, w: f32, h: f32 }
+
+/// Where a nametag goes this frame.
+struct TagSpot { id: u32, x: f32, y: f32, w: f32, h: f32 }
 
 type Picture = Option<(Arc<Wear>, ID2D1Bitmap1)>;
 
 pub struct Scene {
     pub skin: Skin,
+    pub nametags: bool,
+    tags: Vec<TagSpot>,
     hat_img: Picture,
     glasses_img: Picture,
     pub vx: f64,
@@ -125,7 +133,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
 impl Scene {
     pub fn new(bounds: (i32, i32, i32, i32), ui: f32) -> Self {
         Scene {
-            skin: Skin::default(), hat_img: None, glasses_img: None, vx: bounds.0 as f64, vy: bounds.1 as f64, vw: (bounds.2 - bounds.0) as f32, vh: (bounds.3 - bounds.1) as f32, ui,
+            skin: Skin::default(), nametags: true, tags: Vec::new(), hat_img: None, glasses_img: None, vx: bounds.0 as f64, vy: bounds.1 as f64, vw: (bounds.2 - bounds.0) as f32, vh: (bounds.3 - bounds.1) as f32, ui,
             rng: Rng::new(0x5EED), views: HashMap::new(), particles: Vec::new(), rings: Vec::new(), ink: HashMap::new(), ink_order: Vec::new(),
             texts: Vec::new(), scheduled: Vec::new(), snow_until: 0.0, next_drop: HashMap::new(), instances: Vec::new(), shown: Vec::new(), changed: true,
             drawn: [Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1), Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1)],
@@ -143,6 +151,18 @@ impl Scene {
         // New buffers: nothing is known about them, so the next two frames clear everything.
         self.drawn = [Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1), Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1)];
         self.fit = Fit::default();
+    }
+
+    /// The graphics device is gone. Drop everything that belonged to it; the rest is redrawn on the new one.
+    pub fn forget_gpu(&mut self) {
+        self.hat_img = None;
+        self.glasses_img = None;
+        for s in self.ink.values_mut() { s.geo = None; }
+        let (w, h) = (self.vw as i32, self.vh as i32);
+        self.drawn = [Mask::full(w, h), Mask::full(w, h)];
+        self.fit = Fit::default();
+        self.lively = true;
+        self.changed = true;
     }
 
     /// Every area this frame will paint on, with room to spare. Rare, sprawling things just use the whole desktop.
@@ -169,6 +189,7 @@ impl Scene {
             };
             m.mark(p.x - r, p.y - r, p.x + r, p.y + r);
         }
+        for t in &self.tags { m.mark(t.x - 4.0, t.y - 4.0, t.x + t.w + 4.0, t.y + t.h + 4.0); }
         for r in &self.rings {
             let e = r.r + r.width + 4.0;
             m.mark(r.x - e, r.y - e, r.x + e, r.y + e);
@@ -207,7 +228,7 @@ impl Scene {
         let alive: HashSet<u32> = brains.iter().map(|b| b.id).collect();
         self.views.retain(|id, _| alive.contains(id));
         for b in brains {
-            self.views.entry(b.id).or_insert_with(|| View { sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y) });
+            self.views.entry(b.id).or_insert_with(|| View { sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y), name: String::new(), tag: None });
         }
         let slots: HashMap<u32, usize> = if events.is_empty() { HashMap::new() } else { brains.iter().enumerate().map(|(i, b)| (b.id, i)).collect() };
         for (id, evs) in events {
@@ -248,6 +269,7 @@ impl Scene {
             }
             update_blast(v, b, now, dt as f32, self.vx as f32, self.vy as f32);
             update_bubble(v, b, now, gpu);
+            if let Some(g) = gpu { if update_tag(v, b, g) { self.changed = true; } }
             v.prev_mode = b.mode;
         }
         // A shared budget, so 200 buddies can't flood the particle pool.
@@ -651,11 +673,22 @@ impl Scene {
         update(&mut self.glasses_img, glasses);
     }
 
+    /// How far a hat sticks out above the sprite, in sprite pixels.
+    fn hat_height(&self) -> f32 {
+        let head = 2.0;
+        match &self.hat_img {
+            Some((w, _)) => -wear::place(Slot::Hat, w.w, w.h, head, self.skin.hat_size as f32, self.skin.hat_lift as f32).1,
+            None => sprites::HAT_ART[self.skin.hat as usize].len() as f32 - head,
+        }.max(0.0)
+    }
+
     /// Something outside the scene changed, so the next frame must be drawn.
     pub fn touch(&mut self) { self.changed = true; }
 
     pub fn draw(&mut self, gpu: &mut Gpu, brains: &[Brain], props: &Props, wheel: Option<&Wheel>, marquee: Option<&Marquee>, now: f64, alpha: f64) -> windows::core::Result<bool> {
         self.instances.clear();
+        self.tags.clear();
+        let clear = self.hat_height();
         let (ox, oy) = (self.vx, self.vy);
         for b in brains {
             let Some(v) = self.views.get(&b.id) else { continue };
@@ -682,6 +715,15 @@ impl Scene {
                 eye: pal[sprites::EYE as usize][0], tint: [pal[1][0], pal[1][1], pal[1][2]], shadow: if on_ground && lift == 0.0 { 1.0 } else { 0.0 },
                 tint2: t2, pattern: if plain { 0.0 } else { self.skin.pattern as f32 },
             });
+            // Above the head, clear of any hat. A speech bubble takes its place while he talks.
+            if let (true, Some(tag), None) = (self.nametags, &v.tag, &v.bubble) {
+                let ui = self.ui;
+                let (w, h) = ((tag.w + 14.0 * ui).round(), (tag.h + 5.0 * ui).round());
+                let (cx, feet) = ((x - ox).round() as f32, (y - oy - lift).round() as f32);
+                let gap = clear * u as f32 + 5.0 * ui;
+                let top = if upside { feet + gap } else { feet - sprites::H as f32 * u as f32 - gap - h };
+                self.tags.push(TagSpot { id: b.id, x: (cx - w / 2.0).min(self.vw - w - 4.0).max(4.0).round(), y: top.min(self.vh - h - 4.0).max(4.0).round(), w, h });
+            }
         }
         // A held buddy draws above the crowd.
         if let Some(i) = brains.iter().position(|b| b.mode == Mode::Held) {
@@ -735,6 +777,11 @@ impl Scene {
             for i in &self.instances { draw_wear(gpu, i, &self.skin, &self.hat_img, &self.glasses_img); }
         }
         for b in brains { self.draw_tools(gpu, b); }
+        for s in &self.tags {
+            let Some(tag) = self.views.get(&s.id).and_then(|v| v.tag.as_ref()) else { continue };
+            gpu.round_rect(s.x, s.y, s.w, s.h, s.h / 2.0, [0.075, 0.075, 0.1, 0.82], Some(([1.0, 1.0, 1.0, 0.16], 1.0)));
+            gpu.draw_layout(&tag.text, s.x + (s.w - tag.w) / 2.0, s.y + (s.h - tag.h) / 2.0, [1.0; 4]);
+        }
         let mut speaking: Vec<(&Brain, &View)> = brains.iter().filter_map(|b| self.views.get(&b.id).filter(|v| v.bubble.is_some()).map(|v| (b, v))).collect();
         speaking.sort_by(|a, b| b.1.bubble.as_ref().unwrap().start.total_cmp(&a.1.bubble.as_ref().unwrap().start));
         for (b, v) in speaking.into_iter().take(MAX_BUBBLES).rev() { draw_bubble(gpu, v, b, ox as f32, oy as f32, self.vw, self.ui, now, alpha)?; }
@@ -950,6 +997,20 @@ fn update_bubble(v: &mut View, b: &Brain, now: f64, gpu: Option<&Gpu>) {
         }
     }
     if v.bubble.is_some() && now >= b.bubble_until { v.bubble = None; }
+}
+
+/// True when the name changed since last time.
+fn update_tag(v: &mut View, b: &Brain, gpu: &Gpu) -> bool {
+    if v.name == b.name { return false; }
+    v.name.clone_from(&b.name);
+    let name = clean_name(&b.name);
+    v.tag = if name.is_empty() { None } else {
+        gpu.layout(&name, &gpu.tag_font, 1000.0 * ui_of(gpu)).ok().map(|text| {
+            let (w, h) = gpu.layout_size(&text);
+            Tag { text, w, h }
+        })
+    };
+    true
 }
 
 fn ui_of(g: &Gpu) -> f32 { unsafe { g.bubble_font.GetFontSize() / 13.5 } }

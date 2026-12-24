@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::brain::{Speech, Tune, LINE_KEYS};
+use crate::crowd::MAX_BUDDIES;
 use crate::menu::{MenuLook, THEMES};
 use crate::sprites;
 
@@ -14,6 +15,7 @@ pub const GLASSES: [&str; 3] = ["None", "Shades", "Nerd"];
 pub const TRAILS: [&str; 3] = ["None", "Sparkles", "Hearts"];
 pub const MAX_PHRASES: usize = 30;
 pub const MAX_LINE: usize = 80;
+pub const MAX_NAME: usize = 20;
 pub const DEFAULT_SIZE: f64 = 9.0;
 pub const SPEECH_MODES: [&str; 3] = ["Mix both", "Only my lines", "Built-in"];
 
@@ -35,11 +37,21 @@ pub struct Limits { pub size: f64, pub gravity: (f64, f64), pub speed: (f64, f64
 
 pub const NORMAL: Limits = Limits { size: 12.0, gravity: (-2.5, 2.5), speed: (0.25, 3.0), bounce: 1.6, traits: 3.0, chaos: 1.0, friction: (-1.0, 3.0), max_speed: (100.0, 3000.0) };
 pub const UNLEASHED: Limits = Limits { size: 300.0, gravity: (-12.0, 12.0), speed: (0.05, 25.0), bounce: 2.5, traits: 12.0, chaos: 5.0, friction: (-5.0, 12.0), max_speed: (50.0, 20000.0) };
-/// The furthest a typed number can go, after the warning. Keeps the physics from breaking outright.
-pub const TYPED: Limits = Limits { size: 300.0, gravity: (-50.0, 50.0), speed: (0.01, 100.0), bounce: 5.0, traits: 12.0, chaos: 5.0, friction: (-50.0, 50.0), max_speed: (10.0, 50000.0) };
+/// Typed numbers are used exactly as typed, after the warning. These ends are further than the box has room for,
+/// so they only stop damaged files, and values that mean nothing, like a negative walk speed.
+pub const TYPED: Limits = Limits { size: 300.0, gravity: (-1e9, 1e9), speed: (0.01, 1e9), bounce: 1e9, traits: 12.0, chaos: 5.0, friction: (-1e9, 1e9), max_speed: (10.0, 1e9) };
+
+/// One buddy as remembered between runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member { pub name: String, pub tint: String, pub size: f64 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub nametags: bool,
+    pub keep_crew: bool,
+    pub crew: Vec<Member>,
+    /// Windows' own startup list is the truth, so this is filled in from there and never saved.
+    pub autostart: bool,
     pub type_along: bool,
     pub chatty: bool,
     pub pause_menu: bool,
@@ -62,7 +74,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
+        Settings { nametags: true, keep_crew: true, crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new() }
     }
@@ -105,6 +117,11 @@ pub fn apply_preset(t: &mut Tune, name: &str) {
     t.sleepy = sleepy;
     t.playful = playful;
     t.chaos = chaos;
+}
+
+/// One line, trimmed and short enough for a nametag.
+pub fn clean_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(MAX_NAME).collect::<String>().trim_end().to_string()
 }
 
 /// Trimmed, non-empty lines of a sensible length.
@@ -163,6 +180,16 @@ pub fn load(path: &Path) -> Settings {
     }
     if let Some(v) = saved.get("phrases").and_then(Value::as_array) {
         out.phrases = clean_lines(v.iter().filter_map(Value::as_str));
+    }
+    flag(&saved, "nametags", &mut out.nametags);
+    flag(&saved, "keep_crew", &mut out.keep_crew);
+    if let Some(v) = saved.get("crew").and_then(Value::as_array) {
+        for m in v.iter().take(MAX_BUDDIES) {
+            let Some(tint) = m.get("color").and_then(Value::as_str).filter(|t| sprites::TINTS.iter().any(|x| x.0 == *t)) else { continue };
+            let mut size = DEFAULT_SIZE;
+            num(m, "size", 1.0, l.size, &mut size);
+            out.crew.push(Member { name: clean_name(m.get("name").and_then(Value::as_str).unwrap_or("")), tint: tint.into(), size });
+        }
     }
     pick(&saved, "speech_mode", SPEECH_MODES.len(), &mut out.speech_mode);
     if let Some(v) = saved.get("lines") {
@@ -226,9 +253,10 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let lines: serde_json::Map<String, Value> = LINE_KEYS.iter().zip(&s.lines).filter(|(_, l)| !l.trim().is_empty())
         .map(|(key, l)| (key.0.to_string(), json!(l.trim()))).collect();
     let phrases = clean_lines(s.phrases.iter().map(String::as_str));
+    let crew: Vec<Value> = s.crew.iter().map(|c| json!({"name": c.name, "color": c.tint, "size": c.size})).collect();
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
-        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
+        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
                  "hat_lift": k.hat_lift, "glasses_size": k.glasses_size, "glasses_lift": k.glasses_lift},
@@ -271,11 +299,14 @@ mod tests {
                                size: 6.0, phrases: vec!["hello".into()], ..Settings::default() };
         s.skin = Skin { custom: true, color: 0x112233, color2: 0x445566, pattern: 2, hat: 3, glasses: 1, trail: 2, glow: true, glow_power: 1.5, hat_lift: 2.0, ..Skin::default() };
         s.custom_hat = "cap.png".into();
+        s.nametags = false;
+        s.crew = vec![Member { name: "Bean".into(), tint: "teal".into(), size: 7.0 }, Member { name: String::new(), tint: "red".into(), size: 3.0 }];
         s.tune.naps = false;
         s.tune.friction = -0.5;
         s.tune.collide = false;
-        s.tune.gravity = -7.0;
-        s.tune.max_speed = 4000.0;
+        s.tune.gravity = -500.0;
+        s.tune.max_speed = 123456.0;
+        s.tune.bounce = 500.0;
         s.voice = true;
         s.voice_overlap = false;
         s.speech_mode = 1;
@@ -301,7 +332,7 @@ mod tests {
     fn hand_edited_values_are_kept_in_range() {
         let p = temp("range");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, r#"{"size": 900, "look": {"hat": 99, "color": 99999999}, "world": {"gravity": -500, "chaos": 40}, "menu": {"theme": 50, "size": 9}}"#).unwrap();
+        std::fs::write(&p, r#"{"size": 900, "look": {"hat": 99, "color": 99999999}, "world": {"gravity": -5e12, "chaos": 40}, "menu": {"theme": 50, "size": 9}}"#).unwrap();
         let s = load(&p);
         assert_eq!(s.size, 12.0);
         assert_eq!(s.skin.hat, 0);
@@ -310,6 +341,17 @@ mod tests {
         assert_eq!(s.tune.chaos, 1.0);
         assert_eq!(s.menu.theme, 0);
         assert_eq!(s.menu.size, 1.35);
+    }
+
+    #[test]
+    fn damaged_crew_entries_are_skipped_or_cleaned() {
+        let p = temp("crew");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"crew": [{"color": "plaid"}, 5, {"color": "blue", "size": 900, "name": "  A name far too long to fit\n on a tag "}, {"color": "red"}]}"#).unwrap();
+        let crew = load(&p).crew;
+        assert_eq!(crew.len(), 2);
+        assert_eq!((crew[0].name.as_str(), crew[0].size), ("A name far too long", 12.0));
+        assert_eq!(crew[1], Member { name: String::new(), tint: "red".into(), size: DEFAULT_SIZE });
     }
 
     #[test]

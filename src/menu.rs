@@ -18,7 +18,7 @@ const DWELL: f32 = 0.11;              // how long the pointer rests on a section
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Act(&'static str), Doodle, Heart, Star, Ledge, ClearInk, Fire, Rain, Bomb, Fireworks, Snow,
-    Add, AddTen, Remove, RemoveAll, Bigger, Smaller, Summon, Studio(u8), Select, HideAll, Quit,
+    Add, AddTen, Remove, RemoveAll, Bigger, Smaller, Summon, Name, Studio(u8), Select, HideAll, Quit,
 }
 
 impl Action {
@@ -47,6 +47,7 @@ pub const SECTIONS: [Section; 5] = [
         it("➤", "Chase", "Chase my cursor", Action::Act("chase")),
         it("♥", "Love", "Show some love", Action::Act("love")),
         it("☾", "Nap", "Take a nap", Action::Act("sleep")),
+        it("◎", "Summon", "Call everyone to my cursor", Action::Summon),
     ]},
     Section { icon: "✎", label: "Create", color: 0x4D9DFF, items: &[
         it("✎", "Doodle", "Doodle something", Action::Doodle),
@@ -71,7 +72,7 @@ pub const SECTIONS: [Section; 5] = [
         it("✖", "Remove all", "Remove every buddy (the tray icon brings one back)", Action::RemoveAll),
         it("▲", "Bigger", "Make this buddy bigger", Action::Bigger),
         it("▼", "Smaller", "Make this buddy smaller", Action::Smaller),
-        it("◎", "Summon", "Call everyone to my cursor", Action::Summon),
+        it("✎", "Name", "Give this buddy a nametag", Action::Name),
     ]},
     Section { icon: "⚙", label: "Studio", color: 0xB36BFF, items: &[
         it("✦", "Look", "Open Studio: colors and accessories", Action::Studio(0)),

@@ -1,6 +1,6 @@
 [package]
 name = "deskling"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Basically Clawd on your Windows desktop. Unofficial fan project, not affiliated with Anthropic."
 license = "MIT"
@@ -34,6 +34,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",

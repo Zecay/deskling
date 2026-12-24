@@ -29,7 +29,7 @@ Deskling puts Clawd and up to 199 friends on your screen. They walk on your task
 
 It needs Windows 10 or 11. Windows SmartScreen may warn you because the app isn't code-signed yet. Choose **More info**, then **Run anyway**.
 
-To close it, click **Quit** in Deskling Studio, or right-click a buddy and choose **Studio > Quit**. To start it with Windows, put a shortcut to it in the folder that opens from `Win+R` > `shell:startup`.
+To close it, click **Quit** in Deskling Studio, or right-click a buddy and choose **Studio > Quit**. To start it with Windows, turn on **Studio > General > Start with Windows**.
 
 ## Play with them
 
@@ -61,9 +61,10 @@ Open it from the menu, or launch the `.exe` again while it's running.
 | **Look** | Colors, gradients, stripes, spots, hats, glasses, your own imported hat and glasses images, trails, glow |
 | **Personality** | Energy, chattiness, curiosity, sleepiness, playfulness, chaos, presets |
 | **Speech** | Your own lines, lines for specific moments, optional robot voice |
-| **World** | Add or remove buddies, size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
+| **Crew** | Add or remove buddies, name them, show or hide nametags, bring the same crew back after a restart |
+| **World** | Size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
 | **Menu** | Style, theme, accent color, size, opacity, animation speed |
-| **General** | Unleashed mode, chatty, type along, pause while the menu is open, sounds |
+| **General** | Unleashed mode, start with Windows, chatty, type along, pause while the menu is open, sounds |
 
 **Unleashed mode** removes the normal limits: thousands of buddies, giant sizes and extreme physics. Your PC sets the real limit. If it gets too heavy, press **Ctrl+Alt+Shift+R** to remove everyone. With nobody left, click the tray icon to bring a buddy back.
 
@@ -101,7 +102,7 @@ Claude can then make buddies talk, walk, act, leap, draw, run effects and manage
 | `draw` | Shapes, text, fire, clouds, lightning, bombs and ledges |
 | `turtle` | Draw complex pictures with a small Logo language |
 | `fx` | Confetti, fireworks, hearts, sparkles, snow |
-| `crew` | Add, remove or resize buddies |
+| `crew` | Add, remove, resize or name buddies |
 | `status` | Where everyone is |
 
 ## Build from source

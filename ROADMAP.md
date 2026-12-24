@@ -6,12 +6,13 @@
 - Radial and dropdown menus, pins, group commands, tray icon and hotkeys
 - Deskling Studio: looks, personality, physics, menu themes and Unleashed mode
 - Import your own hats and glasses
+- Nametags, a crew that comes back after a restart, and starting with Windows
 
 ## Next: 1.0
 
 - Built-in pixel editor with per-pose animation preview
 - Species packs: cats, ghosts, robots, slimes, your own
-- Names, friendships and rivals, per-buddy settings
+- Friendships and rivals, per-buddy settings
 - Saved crews and profiles, like "Work" and "Party"
 - Outlines, capes and held items
 - Walk zones and allowed monitors

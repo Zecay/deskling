@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 (2026-12-24)
+
+- Nametags: right-click a buddy and choose **Crew > Name**, or use the new Crew page in Studio. One switch hides them all. **Summon** moved to the menu's Play section to make room.
+- Your crew comes back after a restart, with the same names, colors and sizes. You can turn this off on the Crew page.
+- Start with Windows, off by default, in **Studio > General**.
+- Typed physics numbers are now used exactly as typed after the warning. Before, 50000% gravity became 5000%.
+- Fixed buddies never landing with extreme gravity, and disappearing for good with extreme negative friction.
+- Deskling now recovers when the graphics driver resets or updates, instead of closing without a word.
+- The robot voice goes quiet when the buddies are hidden.
+
 ## 0.10.0 (2026-11-23)
 
 - Much lighter on the GPU: the overlay now draws and composites only the parts of the desktop that have something on them.

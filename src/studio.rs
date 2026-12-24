@@ -20,14 +20,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Se
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win;
-use crate::brain::{Mode, Tune, LINE_KEYS, SPEECH_BUILT_IN, SPEECH_ONLY_MINE};
+use crate::brain::{Brain, Mode, Tune, LINE_KEYS, SPEECH_BUILT_IN, SPEECH_ONLY_MINE};
+use crate::crowd::MAX_BUDDIES;
 use crate::gpu::Color;
 use crate::menu::THEMES;
-use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_LINE, MAX_PHRASES, PATTERNS, SPEECH_MODES, TRAILS};
+use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_LINE, MAX_NAME, MAX_PHRASES, PATTERNS, SPEECH_MODES, TRAILS};
 use crate::sprites;
 use crate::wear::{self, Slot, Wardrobe, Wear};
 
-pub const PAGES: [(&str, &str, &str); 7] = [
+pub const PAGES: [(&str, &str, &str); 8] = [
     ("✦", "Look", "Colors, patterns and accessories for your crew."),
     ("☺", "Personality", "How they behave."),
     ("⚙", "World", "Physics, size and what they're allowed to do."),
@@ -35,12 +36,14 @@ pub const PAGES: [(&str, &str, &str); 7] = [
     ("☰", "General", "Everyday options."),
     ("?", "About", "Controls, privacy and version."),
     ("✎", "Speech", "Write what your crew says, and when."),
+    ("☻", "Crew", "Who lives on your desktop, and what they're called."),
 ];
 /// Sidebar order. Page numbers stay fixed because the right-click menu links to them.
-const NAV: [usize; 7] = [0, 1, 6, 2, 3, 4, 5];
+const NAV: [usize; 8] = [0, 1, 6, CREW, 2, 3, 4, 5];
+pub const CREW: usize = 7;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Field { Phrase(usize), New, Line(usize) }
+enum Field { Phrase(usize), New, Line(usize), Name(u32) }
 
 const WIDTH: f32 = 920.0;
 const HEIGHT: f32 = 660.0;
@@ -116,6 +119,15 @@ fn slide_pos(v: f64, lo: f64, hi: f64) -> f32 { (((v - lo) / (hi - lo)) as f32).
 
 fn percent(v: f64) -> String { format!("{}%", (v * 100.0).round() as i64) }
 fn whole(v: f64) -> String { format!("{}", v.round() as i64) }
+
+/// Huge typed numbers, short enough for their little box: 5000000% becomes 5M%.
+fn compact(text: String) -> String {
+    if text.len() <= 8 { return text; }
+    let (digits, unit) = text.strip_suffix('%').map_or((text.as_str(), ""), |d| (d, "%"));
+    let Ok(v) = digits.parse::<f64>() else { return text };
+    let (v, suffix) = if v.abs() >= 1e9 { (v / 1e9, "B") } else { (v / 1e6, "M") };
+    format!("{}{suffix}{unit}", (v * 10.0).round() / 10.0)
+}
 
 fn with_channel(c: u32, shift: u32, value: u32) -> u32 { (c & !(0xFF << shift)) | ((value & 0xFF) << shift) }
 
@@ -307,7 +319,7 @@ impl Ui<'_> {
         }
         let label = match self.nums.typing.as_ref() {
             Some((who, text)) if *who == id => format!("{text}|"),
-            _ => show(*v),
+            _ => compact(show(*v)),
         };
         self.text(&label, &self.f.center, bx, y + 5.0 * k, bw, bh, if typing_here { INK } else { MUTED });
     }
@@ -462,6 +474,7 @@ impl Ui<'_> {
             *focus = Some(me);
         }
         let mut entered = false;
+        let most = if matches!(me, Field::Name(_)) { MAX_NAME } else { MAX_LINE };
         if *focus == Some(me) {
             let input = self.input;
             for &c in &input.chars {
@@ -469,7 +482,7 @@ impl Ui<'_> {
                     '\u{8}' => { if value.pop().is_some() { self.changed = true; } }
                     '\r' => entered = true,
                     '\u{1b}' => *focus = None,
-                    c if !c.is_control() && value.chars().count() < MAX_LINE => { value.push(c); self.changed = true; }
+                    c if !c.is_control() && value.chars().count() < most => { value.push(c); self.changed = true; }
                     _ => {}
                 }
             }
@@ -551,6 +564,7 @@ pub struct Studio {
     last: Instant,
     again: bool,
     count: usize,
+    reveal: Option<u32>,         // scroll to this buddy's name
 }
 
 impl Studio {
@@ -586,7 +600,7 @@ impl Studio {
             let _ = SetForegroundWindow(hwnd);
             INPUT.with(|i| *i.borrow_mut() = Input { dirty: true, ..Input::default() });
             Ok(Studio { hwnd, factory, target: None, art: HashMap::new(), fonts, k, page: page.min(PAGES.len() - 1), scroll: [0.0; PAGES.len()], extent: 0.0, active: None,
-                        focus: None, numbers: Numbers::default(), draft: String::new(), on_top: false, began: Instant::now(), last: Instant::now(), again: false, count: 0 })
+                        focus: None, numbers: Numbers::default(), draft: String::new(), on_top: false, began: Instant::now(), last: Instant::now(), again: false, count: 0, reveal: None })
         }
     }
 
@@ -597,6 +611,13 @@ impl Studio {
             if IsIconic(self.hwnd).as_bool() { let _ = ShowWindow(self.hwnd, SW_RESTORE); }
             let _ = SetForegroundWindow(self.hwnd);
         }
+    }
+
+    /// Ready to type this buddy's name, straight from the right-click menu.
+    pub fn edit_name(&mut self, id: u32) {
+        self.focus = Some(Field::Name(id));
+        self.reveal = Some(id);
+        self.again = true;
     }
 
     pub fn hwnd(&self) -> HWND { self.hwnd }
@@ -647,8 +668,9 @@ impl Studio {
     }
 
     /// Called every loop. It only draws when something happened, so an idle Studio is nearly free.
-    pub fn frame(&mut self, s: &mut Settings, closet: &Wardrobe, count: usize) -> Out {
+    pub fn frame(&mut self, s: &mut Settings, closet: &Wardrobe, crew: &mut [Brain]) -> Out {
         let mut out = Out::default();
+        let count = crew.len();
         let input = INPUT.with(|i| {
             let mut i = i.borrow_mut();
             let snap = Input { x: i.x, y: i.y, press_x: i.press_x, press_y: i.press_y, down: i.down, pressed: i.pressed, released: i.released, wheel: i.wheel,
@@ -707,10 +729,12 @@ impl Studio {
         }
         let start = ui.y;
         let t = self.began.elapsed().as_secs_f64();
+        let mut found = None;
         match self.page {
             0 => page_look(&mut ui, s, closet, &mut out, t),
             1 => page_personality(&mut ui, s),
-            2 => page_world(&mut ui, s, count, &mut out),
+            2 => page_world(&mut ui, s),
+            CREW => found = page_crew(&mut ui, s, crew, &mut self.focus, self.reveal, &mut out, t),
             3 => page_menu(&mut ui, s, &mut out),
             4 => page_general(&mut ui, s),
             5 => page_about(&mut ui),
@@ -763,6 +787,10 @@ impl Studio {
         }
         if out.changed || input.pressed || input.released || self.numbers.apply.is_some() || modal != self.numbers.ask.is_some() { self.again = true; }
         let room = (self.extent - page_h).max(0.0);
+        if self.reveal.take().is_some() {
+            if let Some(y) = found { self.scroll[self.page] = (y - start - page_h / 2.0).max(0.0); }
+            self.again = true;
+        }
         self.scroll[self.page] = self.scroll[self.page].min(room);
         if unsafe { rt.EndDraw(None, None) }.is_err() {
             self.target = None;
@@ -982,15 +1010,44 @@ fn page_speech(ui: &mut Ui, s: &mut Settings, draft: &mut String, focus: &mut Op
     }
 }
 
-fn page_world(ui: &mut Ui, s: &mut Settings, count: usize, out: &mut Out) {
-    let l = s.limits();
+/// Returns where the buddy in `reveal` is on the page.
+fn page_crew(ui: &mut Ui, s: &mut Settings, crew: &mut [Brain], focus: &mut Option<Field>, reveal: Option<u32>, out: &mut Out, t: f64) -> Option<f32> {
     let k = ui.k;
+    let count = crew.len();
+    if ui.input.pressed { *focus = None; }
     ui.heading(&format!("Crew: {count} {}", if count == 1 { "buddy" } else { "buddies" }));
     let added: &[&str] = if s.unleashed { &["+1", "+10", "+100", "+1,000", "Remove all"] } else { &["+1", "+10", "+50", "Remove all"] };
     if let Some(i) = ui.buttons(added) {
         if i == added.len() - 1 { out.remove_all = true; }
         else { out.add = if s.unleashed { [1, 10, 100, 1000][i] } else { [1, 10, 50][i] }; }
     }
+    ui.toggle("Bring them back next time", "Same buddies, names, colors and sizes after a restart", &mut s.keep_crew);
+    ui.toggle("Show nametags", "Only buddies you've named have one", &mut s.nametags);
+    ui.heading("Names");
+    if crew.is_empty() { ui.para("Nobody's here yet. Add a buddy above.", 1.0); }
+    let mut found = None;
+    let (x, w, bottom) = (ui.x, ui.w, HEIGHT * k);
+    for b in crew.iter_mut().take(MAX_BUDDIES) {
+        let y = ui.y;
+        ui.y += 40.0 * k;
+        if reveal == Some(b.id) { found = Some(y); }
+        if y > bottom || ui.y < ui.top { continue; }      // scrolled out of view
+        let body = if s.skin.custom { rgb(s.skin.color) } else { let c = sprites::tint_rgb(&b.tint); [c[0], c[1], c[2], 1.0] };
+        let dark = body[0] * 0.3 + body[1] * 0.59 + body[2] * 0.11 < 0.3;
+        let cell = 1.9 * k;
+        for (col, row, value) in sprites::pixels(0, false) {
+            let c = if value != sprites::EYE { body } else if dark { INK } else { rgb(0x1A1A1A) };
+            ui.rect(x + 2.0 * k + col as f32 * cell, y + 6.0 * k + row as f32 * cell, cell + 0.5, cell + 0.5, c);
+        }
+        if ui.field(x + 46.0 * k, y, w - 46.0 * k, &mut b.name, "No name yet", Field::Name(b.id), focus, t) { *focus = None; }
+    }
+    if count > MAX_BUDDIES { ui.para(&format!("Only the first {MAX_BUDDIES} can be named and brought back."), 1.0); }
+    found
+}
+
+fn page_world(ui: &mut Ui, s: &mut Settings) {
+    let l = s.limits();
+    let k = ui.k;
     ui.heading("Physics");
     ui.slider("Buddy size", &mut s.size, 1.0, l.size, whole);
     s.size = s.size.round();
@@ -1049,6 +1106,7 @@ fn page_general(ui: &mut Ui, s: &mut Settings) {
     if was && !s.unleashed { s.fit(); }
     if s.unleashed { ui.para("If it gets too heavy, press Ctrl+Alt+Shift+R to remove every buddy.", 1.0); }
     ui.heading("Options");
+    ui.toggle("Start with Windows", "Quietly appears when you sign in", &mut s.autostart);
     ui.toggle("Chatty", "Speech bubbles on their own", &mut s.chatty);
     ui.toggle("Type along when I type", "Only detects that a key was pressed, never which", &mut s.type_along);
     ui.toggle("Pause buddies while menu is open", "Off keeps them moving behind the menu", &mut s.pause_menu);
@@ -1093,6 +1151,17 @@ mod tests {
         assert_eq!(parse_number("1200", 1.0), Some(1200.0));
         assert_eq!(parse_number("abc", 1.0), None);
         assert_eq!(parse_number("-", 100.0), None);
+        assert_eq!(parse_number("50000", 100.0).map(|v| percent(v.clamp(TYPED.gravity.0, TYPED.gravity.1))).as_deref(), Some("50000%"));
+        assert!(parse_number("999999999", 1.0).unwrap() <= TYPED.max_speed.1, "the longest number that fits is still kept as typed");
+    }
+
+    #[test]
+    fn huge_numbers_fit_their_box() {
+        assert_eq!(compact("-50000%".into()), "-50000%");
+        assert_eq!(compact("5000000%".into()), "5000000%");
+        assert_eq!(compact("50000000%".into()), "50M%");
+        assert_eq!(compact("-12500000".into()), "-12.5M");
+        assert_eq!(compact("999999999".into()), "1000M");
     }
 
     #[test]

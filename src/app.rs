@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use windows::core::w;
@@ -16,15 +16,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::brain::{Brain, Event, Kind, Mode, Platform, Rng, Tune, HEIGHT};
 use crate::crowd::{Crew, Frame, MAX_BUDDIES, UNLEASHED_BUDDIES};
-use crate::gpu::Gpu;
+use crate::gpu::{Driver, Gpu};
 use crate::ipc::{self, Request};
 use crate::menu::{self, Action, Flags, Marquee, Outcome, Wheel};
 use crate::props::Props;
 use crate::scene::Scene;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Member, Settings};
 use crate::sound::{self, Cue};
 use crate::sprites;
-use crate::studio::Studio;
+use crate::studio::{self, Studio};
 use crate::voice::{self, Voice};
 use crate::wear::{self, Loaded, Slot, Wardrobe};
 use crate::win;
@@ -165,7 +165,15 @@ unsafe fn make_windows(b: (i32, i32, i32, i32), ui: f64) -> windows::core::Resul
     Ok((overlay, grab, menu, select))
 }
 
-struct Screen { gpu: Gpu, scene: Scene, overlay: HWND, grab: HWND, menu: HWND, select: HWND, grab_at: Option<(i32, i32, i32, i32)>, grab_id: Option<u32>, grab_lock: Option<u32> }
+/// How long to keep trying to get the graphics back. Driver updates can take a while.
+const GIVE_UP: Duration = Duration::from_secs(120);
+/// For this long, wait for the real GPU instead of settling for slow software drawing.
+const WAIT_FOR_GPU: Duration = Duration::from_secs(30);
+/// Working this long means a new failure is a new problem, not the old one coming back.
+const STEADY: Duration = Duration::from_secs(10);
+
+/// `gpu` is None for the moment after a driver reset or update, until a new one can be made.
+struct Screen { gpu: Option<Gpu>, had_gpu: bool, lost_at: Instant, tried_at: Instant, scene: Scene, overlay: HWND, grab: HWND, menu: HWND, select: HWND, grab_at: Option<(i32, i32, i32, i32)>, grab_id: Option<u32>, grab_lock: Option<u32> }
 
 pub struct Options { pub port: u16, pub scale: Option<f64>, pub unleashed: bool, pub software: bool, pub background: bool, pub max_buddies: usize, pub headless: bool, pub bench: Option<Vec<usize>>, pub bench_menu: bool }
 
@@ -204,6 +212,8 @@ struct App {
     studio: Option<Studio>,
     voice: Option<Voice>,
     save_at: Option<Instant>,
+    autostart: bool,             // what Windows' startup list says
+    remember_crew: bool,         // off for benches and one-off test runs
     marquee: Option<Marquee>,
     before_menu: HWND,
     paused: f64,                 // simulated time skipped while the menu held the buddies still
@@ -319,6 +329,15 @@ impl App {
             let unit = self.unit_for(scale);
             let default_all = json!("all");
             for i in self.targets(Some(args.get("id").unwrap_or(&default_all)))? { self.crew.brains[i].resize(unit); }
+        }
+        if let Some(name) = args.get("name") {
+            let name = settings::clean_name(name.as_str().ok_or("name must be text")?);
+            let who = match args.get("id") {
+                None if args.get("add").is_some() => vec![self.crew.brains.len() - 1],    // name the one just added
+                id => self.targets(id)?,
+            };
+            for i in who { self.crew.brains[i].name.clone_from(&name); }
+            self.note_crew();
         }
         Ok(format!("{} buddies, ids {}", self.crew.brains.len(), self.ids()))
     }
@@ -780,6 +799,10 @@ impl App {
             }
             Action::Summon => self.summon(),
             Action::Studio(page) => self.open_studio(page as usize),
+            Action::Name => {
+                self.open_studio(studio::CREW);
+                if let Some(st) = &mut self.studio { st.edit_name(id); }
+            }
             Action::Select => self.start_select(),
             Action::HideAll => self.set_user_hidden(true),
             Action::Quit => self.running = false,
@@ -792,6 +815,8 @@ impl App {
     fn open_studio(&mut self, page: usize) {
         if self.screen.is_none() { return; }
         self.close_menu();
+        self.autostart = win::starts_with_windows();     // Task Manager may have changed it
+        self.settings.autostart = self.autostart;
         match &mut self.studio {
             Some(st) => st.show(page),
             None => match Studio::new(self.ui, page) {
@@ -809,7 +834,7 @@ impl App {
         // Above the buddies only while you're using it, so it never covers your other apps.
         // The wheel and box select are drawn on the overlay, so it steps back for those too.
         st.keep_on_top(st.focused() && self.wheel.is_none() && self.marquee.is_none());
-        let out = st.frame(&mut self.settings, &self.closet, self.crew.brains.len());
+        let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains);
         if out.add > 0 {
             for _ in 0..out.add {
                 let near = (!self.crew.brains.is_empty()).then_some(0);
@@ -828,6 +853,13 @@ impl App {
             self.save_at = Some(Instant::now());
         }
         if out.changed {
+            if self.settings.autostart != self.autostart {
+                let wanted = self.settings.autostart;
+                self.autostart = win::set_start_with_windows(wanted);
+                self.settings.autostart = self.autostart;
+                if self.autostart != wanted { win::alert("Windows didn't allow the startup setting to be changed."); }
+            }
+            self.note_crew();
             self.apply_settings();
             self.save_at = Some(Instant::now());   // written shortly after, so dragging a slider doesn't hammer the disk
         }
@@ -870,6 +902,32 @@ impl App {
         }
     }
 
+    /// Keeps the saved crew up to date: who's here, their names, colours and sizes.
+    fn note_crew(&mut self) {
+        if !self.remember_crew { return; }
+        let ui = self.ui;
+        let crew: Vec<Member> = if !self.settings.keep_crew { Vec::new() } else {
+            self.crew.brains.iter().take(MAX_BUDDIES).map(|b| Member { name: settings::clean_name(&b.name), tint: b.tint.clone(), size: (b.unit / ui).round().max(MIN_SCALE) }).collect()
+        };
+        if crew != self.settings.crew {
+            self.settings.crew = crew;
+            self.save_at = Some(Instant::now());
+        }
+    }
+
+    /// Everyone from last time drops in again.
+    fn restore_crew(&mut self) {
+        if !self.remember_crew || !self.settings.keep_crew { return; }
+        for m in self.settings.crew.clone() {
+            if self.spawn(None, Some(&m.tint)).is_err() { break; }
+            let unit = self.unit_for(m.size);
+            if let Some(b) = self.crew.brains.last_mut() {
+                b.name = m.name;
+                b.unit = unit;
+            }
+        }
+    }
+
     /// Push the saved choices into the running crew.
     fn apply_settings(&mut self) {
         self.max_buddies = if self.settings.unleashed { UNLEASHED_BUDDIES } else { self.base_max };
@@ -890,7 +948,8 @@ impl App {
         }
         if let Some(s) = &mut self.screen {
             s.scene.skin = self.settings.skin;
-            s.scene.set_wear(&s.gpu, self.closet.find(Slot::Hat, &self.settings.custom_hat), self.closet.find(Slot::Glasses, &self.settings.custom_glasses));
+            s.scene.nametags = self.settings.nametags;
+            if let Some(gpu) = &s.gpu { s.scene.set_wear(gpu, self.closet.find(Slot::Hat, &self.settings.custom_hat), self.closet.find(Slot::Glasses, &self.settings.custom_glasses)); }
             s.scene.touch();
         }
     }
@@ -924,7 +983,7 @@ impl App {
                 }
                 Shell::TrayMenu | Shell::Hotkey(1) if self.crew.brains.is_empty() => {
                     self.set_user_hidden(false);
-                    self.open_studio(2);
+                    self.open_studio(studio::CREW);
                 }
                 Shell::TrayClick | Shell::Hotkey(2) => { let hide = !self.user_hidden; self.set_user_hidden(hide); }
                 Shell::TrayMenu | Shell::Hotkey(1) => {
@@ -996,7 +1055,7 @@ impl App {
         self.props.update(now, STEP, &mut self.crew.brains, &surfaces, unit);
         let prop_events = std::mem::take(&mut self.props.events);
         if let Some(s) = &mut self.screen {
-            s.scene.step(&self.crew.brains, &self.props, events, prop_events, now, STEP, Some(&s.gpu));
+            s.scene.step(&self.crew.brains, &self.props, events, prop_events, now, STEP, s.gpu.as_ref());
         }
         self.place_grab();
     }
@@ -1018,7 +1077,7 @@ impl App {
 
     /// Our own time this frame, leaving out the wait for the display's next refresh.
     fn last_work(&self, began: Instant) -> f32 {
-        let waited = self.screen.as_ref().map_or(0.0, |s| s.gpu.present_ms.get());
+        let waited = self.screen.as_ref().and_then(|s| s.gpu.as_ref()).map_or(0.0, |g| g.present_ms.get());
         (began.elapsed().as_secs_f32() * 1000.0 - waited).max(0.0)
     }
 
@@ -1027,6 +1086,7 @@ impl App {
         if hide {
             self.close_menu();
             self.end_select(false);
+            if let Some(v) = &self.voice { v.stop(); }
         }
         self.hidden = hide;
         if let Some(s) = &mut self.screen {
@@ -1050,9 +1110,39 @@ impl App {
         self.end_select(true);
         if let Some(s) = &mut self.screen {
             unsafe { let _ = SetWindowPos(s.overlay, HWND_TOPMOST, b.0, b.1, b.2 - b.0, b.3 - b.1, SWP_NOACTIVATE); }
-            let _ = s.gpu.resize((b.2 - b.0).max(1) as u32, (b.3 - b.1).max(1) as u32);
             s.scene.set_bounds(b);
+            let resized = s.gpu.as_mut().map_or(Ok(()), |g| g.resize((b.2 - b.0).max(1) as u32, (b.3 - b.1).max(1) as u32));
+            if resized.is_err() { self.lose_gpu(); }
         }
+    }
+
+    // ---- graphics resets --------------------------------------------------------------
+
+    /// The driver crashed, was updated, or the GPU was switched. The buddies carry on; only the drawing restarts.
+    fn lose_gpu(&mut self) {
+        let Some(s) = &mut self.screen else { return };
+        if s.gpu.take().is_none() { return; }    // dropped first: a window can only have one set of graphics at a time
+        s.scene.forget_gpu();
+        if s.tried_at.elapsed() > STEADY { s.lost_at = Instant::now(); }
+    }
+
+    /// Tries once a second to draw again. False means it's hopeless.
+    fn regain_gpu(&mut self, software: bool) -> bool {
+        let Some(s) = &mut self.screen else { return true };
+        if s.gpu.is_some() || s.tried_at.elapsed() < Duration::from_secs(1) { return true; }
+        let gone = s.lost_at.elapsed();
+        if gone > GIVE_UP { return false; }
+        s.tried_at = Instant::now();
+        let driver = if software { Driver::Software } else if s.had_gpu && gone < WAIT_FOR_GPU { Driver::Hardware } else { Driver::Auto };
+        let b = win::virtual_screen();
+        match Gpu::new(s.overlay, (b.2 - b.0).max(1) as u32, (b.3 - b.1).max(1) as u32, self.ui as f32, driver) {
+            Ok(g) => {
+                s.gpu = Some(g);
+                self.apply_settings();     // hats and glasses have to be sent to the new device
+            }
+            Err(e) => eprintln!("graphics not back yet: {e}"),
+        }
+        true
     }
 }
 
@@ -1075,8 +1165,8 @@ pub fn run(opt: Options) -> i32 {
         let b = win::virtual_screen();
         let ui = unsafe { GetDpiForSystem() } as f64 / 96.0;
         let made = unsafe { make_windows(b, ui) }.and_then(|(overlay, grab, menu, select)| {
-            let gpu = Gpu::new(overlay, (b.2 - b.0) as u32, (b.3 - b.1) as u32, ui as f32, opt.software)?;
-            Ok(Screen { gpu, scene: Scene::new(b, ui as f32), overlay, grab, menu, select, grab_at: None, grab_id: None, grab_lock: None })
+            let gpu = Gpu::new(overlay, (b.2 - b.0) as u32, (b.3 - b.1) as u32, ui as f32, if opt.software { Driver::Software } else { Driver::Auto })?;
+            Ok(Screen { had_gpu: !gpu.software, gpu: Some(gpu), lost_at: Instant::now(), tried_at: Instant::now(), scene: Scene::new(b, ui as f32), overlay, grab, menu, select, grab_at: None, grab_id: None, grab_lock: None })
         });
         match made {
             Ok(s) => (b, ui, Some(s)),
@@ -1101,26 +1191,31 @@ pub fn run(opt: Options) -> i32 {
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
         bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
         now: 0.0, next_platforms: 0.0, next_keys: 0.0, key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
-        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, save_at: None, marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
+        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
     app.apply_settings();
-    let _ = app.spawn(None, None);
+    if app.remember_crew { win::repair_startup(); }
+    app.restore_crew();
+    if app.crew.brains.is_empty() { let _ = app.spawn(None, None); }
     unsafe { timeBeginPeriod(1); }
-    let code = main_loop(&mut app, opt.bench, opt.bench_menu);
+    let code = main_loop(&mut app, opt.bench, opt.bench_menu, opt.software);
     unsafe { timeEndPeriod(1); }
+    app.note_crew();
     app.flush_settings(true);
     app.studio = None;
     if let Some(s) = &app.screen { win::remove_tray(s.overlay); }
     code
 }
 
-fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool) -> i32 {
+fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool, software: bool) -> i32 {
     let started = Instant::now();
     let (mut sim, mut last) = (started.elapsed().as_secs_f64(), started);
     let mut acc = 0.0;
     let mut next_busy = 0.0;
     let mut bench = bench.map(|counts| Bench { counts, stage: 0, began: 0.0, with_menu: bench_menu, start_x: Vec::new() });
     let mut msg = MSG::default();
+    #[cfg(debug_assertions)]
+    let (lose_every, mut next_loss) = (std::env::args().skip_while(|a| a != "--lose-gpu").nth(1).and_then(|s| s.parse::<f64>().ok()), 0.0);
     while app.running {
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1137,6 +1232,7 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool) -> i32 
         let t = frame_start.duration_since(started).as_secs_f64();
         if app.screen.is_some() && t >= next_busy {
             next_busy = t + 1.0;
+            app.note_crew();
             let own = app.screen.as_ref().map_or([0, 0, 0, 0], |s| [s.overlay.0 as isize, s.grab.0 as isize, s.menu.0 as isize, s.select.0 as isize]);
             let hide = app.user_hidden || (bench.is_none() && win::busy_fullscreen(own));
             app.set_hidden(hide);
@@ -1168,16 +1264,26 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool) -> i32 
         let mut presented = false;
         let blend = if app.frozen() { 1.0 } else { acc / STEP };   // no shimmer between two held frames
         let world = sim - app.paused;
-        if let Some(s) = &mut app.screen {
-            let drawn = s.scene.draw(&mut s.gpu, &app.crew.brains, &app.props, app.wheel.as_ref(), app.marquee.as_ref(), world, blend);
-            match drawn {
+        if !app.regain_gpu(software) {
+            win::alert("Deskling lost its connection to the graphics driver and couldn't get it back.\nStart it again, or restart your PC if that doesn't help.");
+            return 1;
+        }
+        let mut failed = false;
+        if let Some(Screen { gpu: Some(gpu), scene, .. }) = &mut app.screen {
+            match scene.draw(gpu, &app.crew.brains, &app.props, app.wheel.as_ref(), app.marquee.as_ref(), world, blend) {
                 Ok(p) => presented = p,
                 Err(e) => {
-                    eprintln!("drawing failed: {e}");
-                    return 1;
+                    eprintln!("drawing failed, starting the graphics again: {e}");
+                    failed = true;
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        if lose_every.is_some_and(|s| t >= next_loss + s) {   // `--lose-gpu 3`: pretends the driver reset, to test the recovery
+            next_loss = t;
+            failed = true;
+        }
+        if failed { app.lose_gpu(); }
         let spent = app.last_work(work);
         if app.work_ms.len() >= 300 { app.work_ms.pop_front(); app.gap_ms.pop_front(); }
         app.work_ms.push_back(spent);

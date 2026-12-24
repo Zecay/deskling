@@ -7,6 +7,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -227,6 +228,62 @@ pub fn remove_tray(hwnd: HWND) {
     unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd)); }
 }
 
+// ---- starting with Windows ------------------------------------------------------------
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Where Task Manager and Settings remember that the user switched a startup app off.
+const APPROVED_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
+/// A copy running with its own settings file is a test, so it must not touch the real entry.
+fn startup_name() -> PCWSTR { if std::env::var_os("DESKLING_SETTINGS").is_some() { w!("Deskling test") } else { w!("Deskling") } }
+
+fn read_registry(key: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+    let mut size = 0u32;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, key, startup_name(), kind, None, None, Some(&mut size)) != ERROR_SUCCESS { return None; }
+        let mut bytes = vec![0u8; size as usize];
+        if RegGetValueW(HKEY_CURRENT_USER, key, startup_name(), kind, None, Some(bytes.as_mut_ptr().cast()), Some(&mut size)) != ERROR_SUCCESS { return None; }
+        bytes.truncate(size as usize);
+        Some(bytes)
+    }
+}
+
+/// The quoted path at the front of a startup command.
+fn command_path(command: &str) -> &str { command.strip_prefix('"').and_then(|c| c.split('"').next()).unwrap_or(command) }
+
+fn startup_command() -> Option<String> {
+    let bytes = read_registry(RUN_KEY, RRF_RT_REG_SZ)?;
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&c| c != 0).collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+/// Will Windows start Deskling at sign-in? An odd first byte is how Task Manager marks "Disabled".
+pub fn starts_with_windows() -> bool {
+    startup_command().is_some() && !read_registry(APPROVED_KEY, RRF_RT_REG_BINARY).and_then(|b| b.first().copied()).is_some_and(|b| b & 1 == 1)
+}
+
+/// Adds or fully removes the startup entry. Returns what's true afterwards.
+pub fn set_start_with_windows(on: bool) -> bool {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, startup_name());
+        if on {
+            if let Ok(exe) = std::env::current_exe() {
+                let command: Vec<u16> = format!("\"{}\" --background", exe.display()).encode_utf16().chain([0]).collect();
+                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, startup_name(), REG_SZ.0, Some(command.as_ptr().cast()), (command.len() * 2) as u32);
+            }
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, startup_name());
+        }
+    }
+    starts_with_windows()
+}
+
+/// The .exe was moved since startup was turned on, so point the entry at where it is now.
+pub fn repair_startup() {
+    let Some(command) = startup_command() else { return };
+    if starts_with_windows() && !std::path::Path::new(command_path(&command)).exists() { set_start_with_windows(true); }
+}
+
 /// A plain Windows message box, for problems when there's no console to print to.
 pub fn alert(text: &str) {
     use windows::core::HSTRING;
@@ -244,7 +301,13 @@ pub fn add_hotkeys(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_floors;
+    use super::{command_path, merge_floors};
+
+    #[test]
+    fn startup_commands_give_back_their_path() {
+        assert_eq!(command_path("\"C:\\My apps\\deskling.exe\" --background"), "C:\\My apps\\deskling.exe");
+        assert_eq!(command_path("C:\\deskling.exe"), "C:\\deskling.exe");
+    }
 
     #[test]
     fn matching_neighbours_share_a_floor_and_others_keep_their_own() {

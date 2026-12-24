@@ -469,6 +469,51 @@ pub mod tests {
         assert_ne!(t.crew.brains[0].mode, Mode::Slide);
     }
 
+    /// Throws one buddy with these physics and lets 20 seconds pass.
+    fn thrown_with(set: impl Fn(&mut Tune)) -> Town {
+        let mut t = Town::new(&[600.0]);
+        t.crew.world.tune.energy = 0.25;
+        set(&mut t.crew.world.tune);
+        t.crew.brains[0].pop_out(600.0, 500.0);
+        t.run(20.0);
+        t
+    }
+
+    #[test]
+    fn extreme_gravity_lets_them_settle() {
+        for g in [12.0, 50.0, 500.0, 1e9] {
+            let t = thrown_with(|n| n.gravity = g);
+            assert_ne!(t.crew.brains[0].mode, Mode::Fall, "gravity {g}");
+            let t = thrown_with(|n| n.gravity = -g);
+            assert!(t.crew.brains[0].on_ceiling(), "gravity -{g}");
+        }
+    }
+
+    #[test]
+    fn no_typed_number_can_lose_a_buddy() {
+        let extremes: [fn(&mut Tune, f64); 6] = [|n, v| n.friction = -v, |n, v| n.friction = v, |n, v| n.speed = v, |n, v| n.bounce = v,
+            |n, v| { n.max_speed = v; n.friction = -v; n.gravity = v; }, |n, v| { n.max_speed = v; n.friction = -v; n.gravity = -v; }];
+        for v in [1e9, 1e5, 50.0] {
+            for sets in extremes {
+                let mut t = thrown_with(|n| sets(n, v));
+                let b = &t.crew.brains[0];
+                assert!((0.0..=1920.0).contains(&b.x) && (0.0..=1080.0).contains(&b.y), "at {} {} with {v}", b.x, b.y);
+                t.crew.world.tune = Tune::default();
+                t.run(20.0);
+                assert_eq!(t.crew.brains[0].y, 1040.0, "Reset brings him back to the floor");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_position_repairs_itself() {
+        let mut t = Town::new(&[600.0]);
+        t.crew.brains[0].x = f64::NAN;
+        t.crew.brains[0].vy = f64::INFINITY;
+        t.run(10.0);
+        assert_eq!(t.crew.brains[0].y, 1040.0);
+    }
+
     #[test]
     fn with_collision_off_they_pass_through_and_ignore_heads() {
         let mut t = Town::new(&[600.0, 610.0]);
