@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.0 (not released yet)
+## 0.12.0 (2026-12-26)
 
 - **AI chat (beta):** talk to your buddies, and they answer in a speech bubble, using a free AI model that runs on your own PC with Ollama or LM Studio. Off by default, in **Studio > AI chat**. It's new and touches a lot of different services, so expect bugs, and please report them.
 - A floating talk bar shows who you're talking to, what you asked and their answer, with a few ideas to start from. Drag it by any part to wherever you like, and it opens there next time. Open it with **Ctrl+Alt+Shift+T**, or right-click a buddy and choose **Play > Talk**.
@@ -10,7 +10,7 @@
 - Let them look at your screen, only when you ask. It's off until you allow it, takes one picture each time and never saves it.
 - Choose which screens they may look at with the tiny arrow next to the eye button. Hold the pointer on the eye to see an outline around the screen they'd look at, or say "look at my left screen" or "look at both screens". A monitor you keep them off is private until you switch it on.
 - Ask "where do I click?" and a buddy hops over to the right button with a glowing frame around it. Say "walk me through it" and they show you the next step each time, on whichever screen it is, until you're done. With Claude, ChatGPT and other online services you can also say "highlight the total", and they put the frame around any text or picture on your screen.
-- Let them use your PC: ask for "open Edge" or "go in Roblox and play my game", and a buddy looks, clicks and types step by step until it's done. Off by default, with a warning when you turn it on. Every screen gets a glowing edge that says who is using your computer, **Esc** stops it right away, and touching your mouse or keyboard pauses it. They ask before they click buttons like Delete, Buy or Send, and command windows and password boxes are off limits.
+- Let them use your PC: ask for "open Edge" or "go in Roblox and play my game", and a buddy opens the app, looks, clicks and types step by step until it's done. Off by default, with a warning when you turn it on. Every screen gets a glowing edge that says who is using your computer, **Esc** stops it right away, and touching your mouse or keyboard pauses it. They ask before they click buttons like Delete, Buy or Send, and command windows and password boxes are off limits.
 - When you ask for something you haven't allowed yet, such as looking at your screen, a card in the talk bar offers to turn it on.
 - Use your Claude plan instead of an API key: your buddies can talk through your own Claude Code. Type in the talk bar or right in Claude Code's window. This uses a Claude Code feature that's still a preview.
 - Connect your own Claude, ChatGPT, Gemini, Groq or OpenRouter account, or any service that works like OpenAI's. Windows stores your key encrypted. If a service is busy or a model was retired, your buddies wait a moment or use another one, and otherwise tell you what's wrong.

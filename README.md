@@ -64,7 +64,7 @@ Open it from the menu, or launch the `.exe` again while it's running.
 | **Speech** | Your own lines, lines for specific moments, optional robot voice |
 | **AI chat** | Talk to your buddies, pick the model, connect your own account, describe their personality |
 | **Crew** | Add or remove buddies, name them, show or hide nametags, bring the same crew back after a restart |
-| **World** | Which monitors they can use, size, gravity, speed, bounce, friction, max speed, collisions, walking on windows, climbing, hanging out, naps |
+| **World** | Which monitors they can use, size, gravity, speed, bounce, friction, max speed, collisions, walking on windows, climbing, hanging out, naps, showing on top of full-screen apps |
 | **Menu** | Style, theme, accent color, size, opacity, animation speed |
 | **General** | Unleashed mode, start with Windows, chatty, type along, pause while the menu is open, sounds |
 
