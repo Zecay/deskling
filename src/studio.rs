@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -740,10 +741,11 @@ pub struct Studio {
 
 /// Kept for the next time Studio opens: starting the drawing from scratch each time leaves something behind in some graphics drivers.
 fn factory() -> Result<ID2D1Factory> {
-    thread_local! { static KEPT: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) }; }
-    if let Some(f) = KEPT.with(|k| k.borrow().clone()) { return Ok(f); }
+    // Never let go of. That would happen when the program has all but ended, and Windows calls that a crash.
+    thread_local! { static KEPT: RefCell<Option<ManuallyDrop<ID2D1Factory>>> = const { RefCell::new(None) }; }
+    if let Some(f) = KEPT.with(|k| k.borrow().clone()) { return Ok(ManuallyDrop::into_inner(f)); }
     let f: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
-    KEPT.with(|k| *k.borrow_mut() = Some(f.clone()));
+    KEPT.with(|k| *k.borrow_mut() = Some(ManuallyDrop::new(f.clone())));
     Ok(f)
 }
 
