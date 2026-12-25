@@ -81,6 +81,7 @@ pub struct Gpu {
     dwrite: IDWriteFactory,
     pub bubble_font: IDWriteTextFormat,
     pub glyph_font: IDWriteTextFormat,
+    pub icon_font: IDWriteTextFormat,
     pub zzz_font: IDWriteTextFormat,
     pub boom_font: IDWriteTextFormat,
     pub menu_font: IDWriteTextFormat,
@@ -265,11 +266,12 @@ impl Gpu {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let bubble_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 13.5 * ui)?;
             let glyph_font = text_format(&dwrite, "Segoe UI Symbol", DWRITE_FONT_WEIGHT_BOLD, 18.0 * ui)?;
+            let icon_font = text_format(&dwrite, &crate::paint::newest(&dwrite, ["Segoe Fluent Icons", "Segoe MDL2 Assets"])?.to_string(), DWRITE_FONT_WEIGHT_NORMAL, 20.0 * ui)?;
             let zzz_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 16.0 * ui)?;
             let boom_font = text_format(&dwrite, "Impact", DWRITE_FONT_WEIGHT_NORMAL, 48.0 * ui)?;
             let menu_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0 * ui)?;
             let tag_font = text_format(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5 * ui)?;
-            for f in [&glyph_font, &zzz_font, &boom_font, &menu_font] {
+            for f in [&glyph_font, &icon_font, &zzz_font, &boom_font, &menu_font] {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             }
@@ -279,7 +281,7 @@ impl Gpu {
                 software: !hardware, width, height, present_ms: std::cell::Cell::new(0.0), device, context, factory2, dcomp, _target: target, stage, layer, old: None, settle: 0, past: Vec::new(), waiting: false, context1, rtv: None, sprite_vs, sprite_ps,
                 shadow_vs, shadow_ps, glow_vs, glow_ps, glow_view: glow_view.unwrap(), sampler: sampler.unwrap(), instances, instance_view, atlas_view: atlas_view.unwrap(), constants: constants.unwrap(),
                 blend: blend.unwrap(), raster: raster.unwrap(), capacity, factory, d2d, brush, round, dwrite,
-                bubble_font, glyph_font, zzz_font, boom_font, menu_font, tag_font,
+                bubble_font, glyph_font, icon_font, zzz_font, boom_font, menu_font, tag_font,
             };
             gpu.bind_targets()?;
             // Windows loads a font the first time it's drawn, which can freeze a frame, so do that now.
@@ -288,6 +290,7 @@ impl Gpu {
             for font in [&gpu.bubble_font, &gpu.glyph_font, &gpu.zzz_font, &gpu.boom_font, &gpu.menu_font, &gpu.tag_font] {
                 gpu.text("Az09!?♪♫✦↻★➤♥☾✎▬✕✸♨☂●❄☻▲▼◎⚙✉⌨‖◌✖‹", font, 200.0, 200.0, [0.0, 0.0, 0.0, 0.01]);
             }
+            for i in [crate::icons::PLAY, crate::icons::PENCIL] { gpu.text(i, &gpu.icon_font, 200.0, 200.0, [0.0, 0.0, 0.0, 0.01]); }
             if let Ok(f) = gpu.handwriting(28.0) { gpu.text("Az09", &f, 200.0, 200.0, [0.0, 0.0, 0.0, 0.01]); }
             gpu.end()?;
             gpu.clear();

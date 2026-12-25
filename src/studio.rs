@@ -1691,7 +1691,8 @@ fn page_world(ui: &mut Ui, s: &mut Settings, monitors: &[Monitor], crew: &[Brain
     ui.end();
     ui.begin("Behaviors");
     ui.toggle("Bump into each other", "Off lets them walk through each other", &mut n.collide);
-    ui.toggle("Climb onto windows", "Hop up onto the top of your apps", &mut n.climb);
+    ui.toggle("Walk on windows", "Off makes them fall past your apps, down to the taskbar", &mut n.windows);
+    if n.windows { ui.toggle("Climb onto windows", "Hop up onto the top of your apps", &mut n.climb); }
     ui.toggle("Hang out together", "Chats, dance-offs, high fives and tag", &mut n.social);
     ui.toggle("Take naps", "Fall asleep when you step away", &mut n.naps);
     if ui.buttons(&["Reset physics and behaviors"], false).is_some() {

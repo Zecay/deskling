@@ -425,6 +425,7 @@ impl App {
         if list.is_empty() { list.push(Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }); }
         let wide = 40.0 * self.unit_for(self.scale);
         for e in win::window_edges(&own, (t + 70.0 * self.ui) as i32, b as i32) {
+            if !e.taskbar && !self.settings.tune.windows { continue; }
             // Only the part in an area they may use, and with room above it to stand.
             let y = e.top as f64;
             let part = |r: &Room| ((e.left as f64).max(r.0), (e.right as f64).min(r.2));

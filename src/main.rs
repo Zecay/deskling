@@ -17,6 +17,7 @@ mod crowd;
 mod ear;
 mod eyes;
 mod gpu;
+mod icons;
 mod ipc;
 mod logo;
 mod mark;

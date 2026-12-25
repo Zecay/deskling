@@ -3,7 +3,7 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::gpu::{pt, Color, Gpu};
-use crate::sprites;
+use crate::{icons, sprites};
 
 pub const HUB: f32 = 46.0;
 const INNER_1: f32 = 54.0;
@@ -40,48 +40,48 @@ pub struct Section { pub icon: &'static str, pub label: &'static str, pub color:
 const fn it(icon: &'static str, label: &'static str, hint: &'static str, action: Action) -> Item { Item { icon, label, hint, action } }
 
 pub const SECTIONS: [Section; 5] = [
-    Section { icon: "♪", label: "Play", color: 0xD77757, items: &[
-        it("✉", "Talk", "Talk to this buddy", Action::Talk),
-        it("♪", "Dance", "Dance", Action::Act("dance")),
-        it("↻", "Backflip", "Do a backflip", Action::Act("backflip")),
-        it("★", "Party", "Dance with confetti", Action::Act("celebrate")),
-        it("♥", "Love", "Show some love", Action::Act("love")),
-        it("☾", "Nap", "Take a nap", Action::Act("sleep")),
-        it("◎", "Summon", "Call everyone to my cursor", Action::Summon),
+    Section { icon: icons::PLAY, label: "Play", color: 0xD77757, items: &[
+        it(icons::CHAT, "Talk", "Talk to this buddy", Action::Talk),
+        it(icons::MUSIC, "Dance", "Dance", Action::Act("dance")),
+        it(icons::FLIP, "Backflip", "Do a backflip", Action::Act("backflip")),
+        it(icons::PARTY, "Party", "Dance with confetti", Action::Act("celebrate")),
+        it(icons::HEART_FULL, "Love", "Show some love", Action::Act("love")),
+        it(icons::MOON, "Nap", "Take a nap", Action::Act("sleep")),
+        it(icons::TARGET, "Summon", "Call everyone to my cursor", Action::Summon),
     ]},
-    Section { icon: "✎", label: "Create", color: 0x4D9DFF, items: &[
-        it("✎", "Doodle", "Doodle something", Action::Doodle),
-        it("♥", "Heart", "Draw a heart", Action::Heart),
-        it("★", "Star", "Draw a star", Action::Star),
-        it("▬", "Ledge", "Draw a ledge to stand on", Action::Ledge),
-        it("✕", "Clear", "Clear all drawings", Action::ClearInk),
-        it("⬚", "Select", "Drag a box around buddies", Action::Select),
+    Section { icon: icons::PENCIL, label: "Create", color: 0x4D9DFF, items: &[
+        it(icons::DOODLE, "Doodle", "Doodle something", Action::Doodle),
+        it(icons::HEART, "Heart", "Draw a heart", Action::Heart),
+        it(icons::STAR, "Star", "Draw a star", Action::Star),
+        it(icons::LEDGE, "Ledge", "Draw a ledge to stand on", Action::Ledge),
+        it(icons::ERASER, "Clear", "Clear all drawings", Action::ClearInk),
+        it(icons::SELECT, "Select", "Drag a box around buddies", Action::Select),
     ]},
-    Section { icon: "✸", label: "Chaos", color: 0xFF4D6D, items: &[
-        it("✸", "Explode", "Burst into pixels", Action::Act("explode")),
-        it("♨", "Fire", "Start a fire", Action::Fire),
-        it("☂", "Rain", "Make it rain", Action::Rain),
-        it("●", "Bomb", "Drop a bomb", Action::Bomb),
-        it("✦", "Fireworks", "Fireworks", Action::Fireworks),
-        it("❄", "Snow", "Let it snow", Action::Snow),
-        it("➤", "Chase", "Chase my cursor", Action::Act("chase")),
+    Section { icon: icons::BOLT, label: "Chaos", color: 0xFF4D6D, items: &[
+        it(icons::BURST, "Explode", "Burst into pixels", Action::Act("explode")),
+        it(icons::FLAME, "Fire", "Start a fire", Action::Fire),
+        it(icons::RAIN, "Rain", "Make it rain", Action::Rain),
+        it(icons::BOMB, "Bomb", "Drop a bomb", Action::Bomb),
+        it(icons::FIREWORKS, "Fireworks", "Fireworks", Action::Fireworks),
+        it(icons::SNOW, "Snow", "Let it snow", Action::Snow),
+        it(icons::POINTER, "Chase", "Chase my cursor", Action::Act("chase")),
     ]},
-    Section { icon: "☻", label: "Crew", color: 0x4DD599, items: &[
-        it("+", "Add", "Add a buddy", Action::Add),
-        it("⁺¹⁰", "Add 10", "Add 10 buddies", Action::AddTen),
-        it("−", "Remove", "Remove this buddy", Action::Remove),
-        it("✖", "Remove all", "Remove every buddy (the tray icon brings one back)", Action::RemoveAll),
-        it("▲", "Bigger", "Make this buddy bigger", Action::Bigger),
-        it("▼", "Smaller", "Make this buddy smaller", Action::Smaller),
-        it("✎", "Name", "Give this buddy a nametag", Action::Name),
+    Section { icon: icons::PEOPLE, label: "Crew", color: 0x4DD599, items: &[
+        it(icons::ADD, "Add", "Add a buddy", Action::Add),
+        it(icons::GROUP, "Add 10", "Add 10 buddies", Action::AddTen),
+        it(icons::REMOVE, "Remove", "Remove this buddy", Action::Remove),
+        it(icons::TRASH, "Remove all", "Remove every buddy (the tray icon brings one back)", Action::RemoveAll),
+        it(icons::GROW, "Bigger", "Make this buddy bigger", Action::Bigger),
+        it(icons::SHRINK, "Smaller", "Make this buddy smaller", Action::Smaller),
+        it(icons::TAG, "Name", "Give this buddy a nametag", Action::Name),
     ]},
-    Section { icon: "⚙", label: "Studio", color: 0xB36BFF, items: &[
-        it("✦", "Look", "Open Studio: colors and accessories", Action::Studio(0)),
-        it("☺", "Personality", "Open Studio: how they behave", Action::Studio(1)),
-        it("⚙", "World", "Open Studio: physics and behaviors", Action::Studio(2)),
-        it("◉", "Menu", "Open Studio: change this menu", Action::Studio(3)),
-        it("◌", "Hide all", "Hide everyone (tray icon brings them back)", Action::HideAll),
-        it("✖", "Quit", "Quit Deskling", Action::Quit),
+    Section { icon: icons::GEAR, label: "Studio", color: 0xB36BFF, items: &[
+        it(icons::PALETTE, "Look", "Open Studio: colors and accessories", Action::Studio(0)),
+        it(icons::SMILE, "Personality", "Open Studio: how they behave", Action::Studio(1)),
+        it(icons::GLOBE, "World", "Open Studio: physics and behaviors", Action::Studio(2)),
+        it(icons::LINES, "Menu", "Open Studio: change this menu", Action::Studio(3)),
+        it(icons::HIDE, "Hide all", "Hide everyone (tray icon brings them back)", Action::HideAll),
+        it(icons::POWER, "Quit", "Quit Deskling", Action::Quit),
     ]},
 ];
 
@@ -216,6 +216,9 @@ impl Wheel {
     }
 
     pub fn section_color(&self, i: usize) -> u32 { if self.look.rainbow { SECTIONS[i].color } else { self.look.accent } }
+
+    /// A pinned item keeps the colour of the section it's from.
+    fn item_color(&self, item: &Item) -> u32 { SECTIONS.iter().position(|s| s.items.iter().any(|i| i.label == item.label)).map_or(self.look.accent, |s| self.section_color(s)) }
 
     fn hit_list(&self, px: f32, py: f32) -> Spot {
         let (dx, dy) = ((px - self.x) / self.ui + LIST_W / 2.0, (py - self.y) / self.ui + LIST_H / 2.0);
@@ -514,7 +517,7 @@ pub fn draw(gpu: &Gpu, w: &Wheel, ox: f32, oy: f32, buddy: Option<(f32, f32, f32
         slice(gpu, cx, cy, INNER_1 * u * t, INNER_2 * u * t, mid, half, faded(mix(glass, accent, g * 0.92), a), faded(mix(rim, accent, g), a), 1.2 * u)?;
         let r = (INNER_1 + INNER_2) / 2.0 * u * t;
         let (tx, ty) = (cx + mid.cos() * r, cy + mid.sin() * r);
-        gpu.text(sec.icon, &gpu.glyph_font, tx, ty - 8.0 * u, faded(mix(accent, ink, g), a));
+        icons::draw(gpu, sec.icon, tx, ty - 9.0 * u, u, faded(mix(accent, ink, g), a))?;
         gpu.text(sec.label, &gpu.menu_font, tx, ty + 13.0 * u, faded(mix(muted, ink, g), a));
     }
 
@@ -532,8 +535,8 @@ pub fn draw(gpu: &Gpu, w: &Wheel, ox: f32, oy: f32, buddy: Option<(f32, f32, f32
             slice(gpu, cx, cy, r1 * u, r2 * u, mid, ITEM_ARC / 2.0, faded(mix(glass, accent, g * 0.95), a), faded(mix(rim, accent, g), a), 1.2 * u)?;
             let r = (r1 + r2) / 2.0 * u;
             let (tx, ty) = (cx + mid.cos() * r, cy + mid.sin() * r);
-            let ink = if live { mix(muted, ink, g) } else { [0.4, 0.4, 0.44, 1.0] };
-            gpu.text(item.icon, &gpu.glyph_font, tx, ty - 9.0 * u, faded(ink, a));
+            let (tint, ink) = if live { (mix(hex(w.item_color(item)), ink, g), mix(muted, ink, g)) } else { ([0.4, 0.4, 0.44, 1.0], [0.4, 0.4, 0.44, 1.0]) };
+            icons::draw(gpu, item.icon, tx, ty - 10.0 * u, u, faded(tint, a))?;
             gpu.text(item.label, &gpu.menu_font, tx, ty + 13.0 * u, faded(ink, a));
             if w.open.is_some() && w.pins.iter().any(|p| p.label == item.label) { gpu.oval(tx - 15.0 * u, ty - 18.0 * u, 3.5 * u, 3.5 * u, faded(hex(0xFFD23F), a)); }
         }
@@ -545,11 +548,11 @@ pub fn draw(gpu: &Gpu, w: &Wheel, ox: f32, oy: f32, buddy: Option<(f32, f32, f32
     gpu.ring(cx, cy, hub_r, hub_r, 1.6 * u, faded(hex(w.open.map_or(w.look.accent, |s| w.section_color(s))), fade));
     let many = format!("{} buddies", w.group.len());
     let (icon, title) = match w.open {
-        Some(s) => ("‹", SECTIONS[s].label),
-        None if w.group.len() > 1 => ("✕", many.as_str()),
-        None => ("✕", "Close"),
+        Some(s) => (icons::BACK, SECTIONS[s].label),
+        None if w.group.len() > 1 => (icons::CLOSE, many.as_str()),
+        None => (icons::CLOSE, "Close"),
     };
-    gpu.text(icon, &gpu.glyph_font, cx, cy - 9.0 * u, faded(ink, fade));
+    icons::draw(gpu, icon, cx, cy - 9.0 * u, u, faded(ink, fade))?;
     gpu.text(if w.open.is_some() && over_hub { "Back" } else { title }, &gpu.menu_font, cx, cy + 13.0 * u, faded(muted, fade));
 
     let top = cy - (OUTER_2 + 12.0) * u;
@@ -595,7 +598,7 @@ fn draw_list(gpu: &Gpu, w: &Wheel, cx: f32, cy: f32, glass: Color, rim: Color, m
         let y = row(i);
         let slide = (1.0 - spring((w.age - i as f32 * 0.02) / 0.2)) * -12.0 * u;
         if g > 0.01 { gpu.round_rect(l + 8.0 * u + slide, y + 3.0 * u, (LIST_LEFT - 12.0) * u, (LIST_ROW - 6.0) * u, 9.0 * u, faded(accent, a * g * 0.92), None); }
-        gpu.text(sec.icon, &gpu.glyph_font, l + 30.0 * u + slide, y + LIST_ROW / 2.0 * u, faded(mix(accent, ink, g), a));
+        icons::draw(gpu, sec.icon, l + 30.0 * u + slide, y + LIST_ROW / 2.0 * u, u, faded(mix(accent, ink, g), a))?;
         gpu.text(sec.label, &gpu.menu_font, l + 96.0 * u + slide, y + LIST_ROW / 2.0 * u, faded(mix(muted, ink, g), a));
         if w.open == Some(i) { gpu.text("›", &gpu.menu_font, l + (LIST_LEFT - 16.0) * u, y + LIST_ROW / 2.0 * u, faded(ink, a)); }
     }
@@ -615,7 +618,7 @@ fn draw_list(gpu: &Gpu, w: &Wheel, cx: f32, cy: f32, glass: Color, rim: Color, m
         let y = row(j);
         if g > 0.01 { gpu.round_rect(x2 + 6.0 * u + shift, y + 3.0 * u, (LIST_W - LIST_LEFT - 14.0) * u, (LIST_ROW - 6.0) * u, 9.0 * u, faded(accent, a * g * 0.95), None); }
         let c = if live { mix(muted, ink, g) } else { [0.4, 0.4, 0.44, 1.0] };
-        gpu.text(item.icon, &gpu.glyph_font, x2 + 28.0 * u + shift, y + LIST_ROW / 2.0 * u, faded(c, a));
+        icons::draw(gpu, item.icon, x2 + 28.0 * u + shift, y + LIST_ROW / 2.0 * u, u, faded(if live { mix(hex(w.item_color(item)), ink, g) } else { c }, a))?;
         gpu.text(item.label, &gpu.menu_font, x2 + 104.0 * u + shift, y + LIST_ROW / 2.0 * u, faded(c, a));
         if w.pins.iter().any(|p| p.label == item.label) && w.open.is_some() {
             gpu.oval(x2 + (LIST_W - LIST_LEFT - 22.0) * u + shift, y + LIST_ROW / 2.0 * u, 3.5 * u, 3.5 * u, faded(hex(0xFFD23F), a));
@@ -851,5 +854,6 @@ mod tests {
     #[test]
     fn rings_fit_the_item_counts() {
         for s in &SECTIONS { assert!(s.items.len() <= 7, "{} has too many items", s.label); }
+        for s in &SECTIONS { assert!(icons::known(s.icon) && s.items.iter().all(|i| icons::known(i.icon)), "{} has an icon that can't be drawn", s.label); }
     }
 }

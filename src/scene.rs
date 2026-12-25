@@ -1080,6 +1080,7 @@ fn draw_particle(gpu: &Gpu, p: &Particle, ui: f32) {
         Look::Heart => draw_grid(gpu, &sprites::HEART, 0xFF4D6D, p.x, p.y, (2.0 * ui).round().max(1.0)),
         Look::Star => draw_grid(gpu, &sprites::STAR, 0xFFD23F, p.x, p.y, (2.0 * ui).round().max(1.0)),
         Look::Text(text, font, c) => {
+            if text.starts_with(|c: char| c.is_ascii_lowercase() || c >= '\u{E000}') && *font == 1 { let _ = crate::icons::draw(gpu, text, p.x, p.y, ui, *c); return; }
             let f = match font { 1 => &gpu.glyph_font, 2 => &gpu.zzz_font, _ => &gpu.boom_font };
             gpu.text(text, f, p.x, p.y, *c);
         }

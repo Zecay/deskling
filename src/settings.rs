@@ -305,6 +305,7 @@ pub fn load(path: &Path) -> Settings {
         num(v, "sleepy", 0.25, l.traits, &mut t.sleepy);
         num(v, "playful", 0.2, l.traits, &mut t.playful);
         num(v, "chaos", 0.0, l.chaos, &mut t.chaos);
+        flag(v, "windows", &mut t.windows);
         flag(v, "climb", &mut t.climb);
         flag(v, "social", &mut t.social);
         flag(v, "naps", &mut t.naps);
@@ -339,7 +340,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
                  "hat_lift": k.hat_lift, "glasses_size": k.glasses_size, "glasses_lift": k.glasses_lift},
         "world": {"gravity": t.gravity, "speed": t.speed, "bounce": t.bounce, "friction": t.friction, "collide": t.collide, "max_speed": t.max_speed, "energy": t.energy, "chatter": t.chatter,
                   "curiosity": t.curiosity, "sleepy": t.sleepy, "playful": t.playful, "chaos": t.chaos,
-                  "climb": t.climb, "social": t.social, "naps": t.naps},
+                  "windows": t.windows, "climb": t.climb, "social": t.social, "naps": t.naps},
         "menu": {"list": m.list, "theme": m.theme, "rainbow": m.rainbow, "accent": m.accent, "size": m.size,
                  "opacity": m.opacity, "speed": m.speed},
     })).unwrap_or_default();

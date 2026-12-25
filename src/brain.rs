@@ -164,7 +164,7 @@ pub struct Snap { pub id: u32, pub x: f64, pub y: f64, pub unit: f64, pub mode: 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tune {
     pub gravity: f64, pub speed: f64, pub bounce: f64, pub energy: f64, pub chatter: f64, pub curiosity: f64,
-    pub sleepy: f64, pub playful: f64, pub chaos: f64, pub climb: bool, pub social: bool, pub naps: bool,
+    pub sleepy: f64, pub playful: f64, pub chaos: f64, /** Whether the tops of your windows are ground. */ pub windows: bool, pub climb: bool, pub social: bool, pub naps: bool,
     pub wild: bool,             // Unleashed mode
     pub friction: f64,          // below zero, moving makes them faster
     pub collide: bool,          // bump into each other and stand on heads
@@ -174,7 +174,7 @@ pub struct Tune {
 impl Default for Tune {
     fn default() -> Self {
         Tune { gravity: 1.0, speed: 1.0, bounce: 1.0, energy: 1.0, chatter: 1.0, curiosity: 1.0, sleepy: 1.0, playful: 1.0, chaos: 0.0,
-               climb: true, social: true, naps: true, wild: false, friction: 1.0, collide: true, max_speed: MAX_THROW }
+               windows: true, climb: true, social: true, naps: true, wild: false, friction: 1.0, collide: true, max_speed: MAX_THROW }
     }
 }
 

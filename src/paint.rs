@@ -87,19 +87,19 @@ pub struct Fonts {
     pub center: IDWriteTextFormat, pub note: IDWriteTextFormat, pub tiny: IDWriteTextFormat, pub icon: IDWriteTextFormat, pub icon_small: IDWriteTextFormat,
 }
 
+/// Windows 11 has newer versions of some fonts. Windows 10 gets the one it knows.
+pub fn newest(dw: &IDWriteFactory, names: [&str; 2]) -> Result<HSTRING> {
+    let (mut installed, mut at, mut found) = (None, 0, BOOL(0));
+    unsafe { dw.GetSystemFontCollection(&mut installed, false)?; }
+    let new = installed.is_some_and(|c| unsafe { c.FindFamilyName(&HSTRING::from(names[0]), &mut at, &mut found) }.is_ok() && found.as_bool());
+    Ok(HSTRING::from(if new { names[0] } else { names[1] }))
+}
+
 impl Fonts {
     pub fn new(k: f32) -> Result<Fonts> {
         unsafe {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let mut installed = None;
-            dw.GetSystemFontCollection(&mut installed, false)?;
-            // Windows 11 has newer versions of both fonts. Windows 10 gets the ones it knows.
-            let first = |names: [&'static str; 2]| {
-                let (mut at, mut found) = (0, BOOL(0));
-                let new = installed.as_ref().is_some_and(|c| c.FindFamilyName(&HSTRING::from(names[0]), &mut at, &mut found).is_ok() && found.as_bool());
-                HSTRING::from(if new { names[0] } else { names[1] })
-            };
-            let (display, words, icons) = (first(["Segoe UI Variable Display", "Segoe UI"]), first(["Segoe UI Variable Text", "Segoe UI"]), first(["Segoe Fluent Icons", "Segoe MDL2 Assets"]));
+            let (display, words, icons) = (newest(&dw, ["Segoe UI Variable Display", "Segoe UI"])?, newest(&dw, ["Segoe UI Variable Text", "Segoe UI"])?, newest(&dw, ["Segoe Fluent Icons", "Segoe MDL2 Assets"])?);
             let font = |family: &HSTRING, weight, size: f32| dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * k, w!("en-us"));
             let (normal, half) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
             let fonts = Fonts {
