@@ -378,6 +378,14 @@ impl Brain {
     /// Walking upside down along the top of the screen.
     pub fn on_ceiling(&self) -> bool { self.plat.is_some_and(|p| p.kind == Kind::Ceiling) }
 
+    /// Which way up he is. With negative gravity his feet point up, also in your hand and in the air.
+    pub fn upside_down(&self) -> bool {
+        match self.mode {
+            Mode::Held | Mode::Fall => self.tune.gravity < 0.0,
+            _ => self.on_ceiling() || self.hop.is_some_and(|h| h.target.kind == Kind::Ceiling),
+        }
+    }
+
     fn ceiling(&self, w: &World) -> Platform {
         let reach = HALF_W * self.unit;
         let (l, t, r, _) = w.room(self.x, self.y);
@@ -1111,7 +1119,8 @@ impl Brain {
     }
 
     fn held(&mut self, dt: f64) {
-        let target = clamp(self.vx / self.unit * 0.12, -60.0, 60.0);
+        // His feet trail behind, so it's the other way round when they point up.
+        let target = clamp(self.vx / self.unit * if self.upside_down() { -0.12 } else { 0.12 }, -60.0, 60.0);
         let angle = if self.angle <= 180.0 { self.angle } else { self.angle - 360.0 };
         self.spin += ((target - angle) * 60.0 - self.spin * 7.0) * dt;
         self.angle = (angle + self.spin * dt).rem_euclid(360.0);
@@ -1919,6 +1928,27 @@ mod tests {
             ("turtle", json!({"prog": "fd 10 jump"})), ("draw", json!({"kind": "platform", "pts": [[1, 1]]})),
         ] {
             assert!(b.command(cmd, &args, &c.w).is_err(), "{cmd} {args}");
+        }
+    }
+
+    #[test]
+    fn negative_gravity_keeps_his_feet_up_in_your_hand() {
+        let (mut b, mut c) = landed();
+        for (gravity, up) in [(1.0, false), (0.0, false), (-1.0, true)] {
+            c.w.tune.gravity = gravity;
+            b.tune.gravity = gravity;
+            let (mut cx, cy) = (600.0, 500.0);
+            b.grab(cx, cy);
+            assert_eq!(b.upside_down(), up, "gravity {gravity}");
+            for _ in 0..20 {
+                cx += 8.0;
+                b.now += DT;
+                b.hold(cx, cy, &c.w);
+                b.held(DT);
+            }
+            assert_eq!(b.angle > 180.0, up, "his feet trail behind: {}", b.angle);
+            b.release();
+            assert_eq!(b.upside_down(), up, "and on the way there");
         }
     }
 

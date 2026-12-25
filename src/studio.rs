@@ -1693,7 +1693,7 @@ fn screen_map(ui: &mut Ui, s: &mut Settings, monitors: &[Monitor], crew: &[Brain
         if x2 - x1 < 2.0 * side || y2 - y1 < over + under { continue; }
         let (x, y) = (x.clamp(x1 + side, x2 - side), y.clamp(y1 + over, y2 - under));
         let draw = || ui.buddy(sprites::pose(b.mode, b.sub, b.clock, false), b.facing < 0, (x - 8.0 * u).round(), (y - 10.0 * u).round(), u, &Coat::plain(coat_of(s, b)));
-        if b.on_ceiling() { ui.flipped(y - 5.0 * u, draw) } else { draw() }
+        if b.upside_down() { ui.flipped(y - 5.0 * u, draw) } else { draw() }
     }
     ui.y = top + h + 9.0 * k;
     let warned = warn.is_some_and(|w| w.elapsed().as_secs() < 4);

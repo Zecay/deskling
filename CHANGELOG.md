@@ -19,6 +19,7 @@
 - Choose which monitors your buddies can use: **Studio > World** shows your screens with the buddies moving on them. Click a screen to keep them off it, along with their bubbles, rockets and other effects, even when there are thousands.
 - New icons in the menu, in the colour of their section.
 - New switch to keep buddies off your windows: turn off **Walk on windows** in **Studio > World**, and they fall past your apps, down to the taskbar.
+- With negative gravity, buddies stay upside down while you hold or throw them, and turn over in the air when gravity changes sides.
 - Fixed buddies flickering while they jump, fly or run across the screen.
 - A buddy you're holding stays in front of the others, also while someone explodes.
 - Buddies no longer block clicks on the taskbar, and they step up onto it when an auto-hidden one slides in.

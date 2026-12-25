@@ -84,6 +84,8 @@ struct Bit { x: f32, y: f32, vx: f32, vy: f32, fx: f32, fy: f32, col: f32, row: 
 struct Blast { bits: Vec<Bit>, end: f64, floor: f32 }
 
 struct View {
+    /// Degrees he's turned over, on his way to 0 or 180.
+    roll: f64,
     sq: f64, sq_v: f64, prev_mode: Mode, blast: Option<Blast>, bubble: Option<Bubble>, bubble_id: u64, next_zzz: f64,
     last: (f64, f64), cur: (f64, f64), name: String, tag: Option<Tag>,
 }
@@ -230,7 +232,8 @@ impl Scene {
                 let (l, _, r, _) = self.around(cx, feet);
                 let left = (cx - w / 2.0).min(r - w - 4.0).max(l + 4.0);
                 let spare = 24.0 * ui;
-                let (top, bottom) = if b.on_ceiling() { (feet, feet + 2.0 * u + 8.0 * ui + h) } else { (feet - 12.0 * u - 8.0 * ui - h, feet - 10.0 * u) };
+                let (above, below) = (feet - 12.0 * u - 8.0 * ui - h, feet + 2.0 * u + 8.0 * ui + h);
+                let (top, bottom) = if b.on_ceiling() { (feet, below) } else if b.upside_down() { (above, below) } else { (above, feet - 10.0 * u) };
                 m.mark(left.min(cx) - spare, top - spare, (left + w).max(cx) + spare, bottom + spare);
             }
         }
@@ -252,7 +255,7 @@ impl Scene {
         let alive: HashSet<u32> = brains.iter().map(|b| b.id).collect();
         self.views.retain(|id, _| alive.contains(id));
         for b in brains {
-            self.views.entry(b.id).or_insert_with(|| View { sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y), name: String::new(), tag: None });
+            self.views.entry(b.id).or_insert_with(|| View { roll: over(b), sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y), name: String::new(), tag: None });
         }
         let slots: HashMap<u32, usize> = if events.is_empty() { HashMap::new() } else { brains.iter().enumerate().map(|(i, b)| (b.id, i)).collect() };
         for (id, evs) in events {
@@ -287,6 +290,7 @@ impl Scene {
                 trail.push(((b.x - self.vx) as f32, (b.y - self.vy) as f32 - 2.0 * b.unit as f32, b.unit as f32));
             }
             spring(v, b, dt);
+            v.roll += (over(b) - v.roll).clamp(-ROLL * dt, ROLL * dt);
             if b.mode == Mode::Sleep && now >= v.next_zzz {
                 v.next_zzz = now + 1.8;
                 zzz.push(((b.x - self.vx) as f32 + 6.0 * b.unit as f32, (b.y - self.vy - sprites::H as f64 * b.unit) as f32, b.unit as f32));
@@ -723,8 +727,8 @@ impl Scene {
             let jump = (v.cur.0 - v.last.0).abs() + (v.cur.1 - v.last.1).abs();
             let (x, y) = if b.mode == Mode::Held || jump > 200.0 * b.unit { (b.x, b.y) } else { (lerp(v.last.0, v.cur.0, alpha), lerp(v.last.1, v.cur.1, alpha)) };
             let u = b.unit;
-            let upside = b.on_ceiling() || b.hop.is_some_and(|h| h.target.kind == crate::brain::Kind::Ceiling);
-            let angle = ((b.angle + if upside { 180.0 } else { 0.0 }) / 15.0).round() * 15.0 % 360.0;
+            let upside = b.upside_down();
+            let angle = ((b.angle + v.roll) / 15.0).round() * 15.0 % 360.0;
             let sy = if angle != 0.0 { 1.0 } else { ((v.sq.clamp(SQ_LOW, SQ_HIGH) / SQ_STEP).round() * SQ_STEP * 100.0).round() / 100.0 };
             let mut shake = 0.0;
             if b.mode == Mode::Act && (b.sub == "angry" || b.sub == "scared") {
@@ -738,7 +742,7 @@ impl Scene {
             let on_ground = (b.mode.standing() || b.mode == Mode::Slide) && !upside;
             self.instances.push(Instance {
                 x: (x - ox + shake).round() as f32, y: (y - oy - lift).round() as f32, unit: u as f32, sy: sy as f32,
-                angle: (angle as f32).to_radians(), frame: frame as f32, flip: if (b.facing < 0) != upside { 1.0 } else { 0.0 },   // turning 180 degrees mirrors him too
+                angle: (angle as f32).to_radians(), frame: frame as f32, flip: if (b.facing < 0) != (v.roll > 90.0) { 1.0 } else { 0.0 },   // turning 180 degrees mirrors him too
                 eye: pal[sprites::EYE as usize][0], tint: [pal[1][0], pal[1][1], pal[1][2]], shadow: if on_ground && lift == 0.0 { 1.0 } else { 0.0 },
                 tint2: t2, pattern: if plain { 0.0 } else { self.skin.pattern as f32 },
             });
@@ -748,7 +752,7 @@ impl Scene {
                 let (w, h) = ((tag.w + 14.0 * ui).round(), (tag.h + 5.0 * ui).round());
                 let (cx, feet) = ((x - ox).round() as f32, (y - oy - lift).round() as f32);
                 let gap = clear * u as f32 + 5.0 * ui;
-                let top = if upside { feet + gap } else { feet - sprites::H as f32 * u as f32 - gap - h };
+                let top = if upside && (b.on_ceiling() || feet + gap + h + 4.0 <= self.around(cx, feet).3) { feet + gap } else { feet - sprites::H as f32 * u as f32 - gap - h };
                 let (l, t, r, b2) = self.around(cx, feet);
                 self.tags.push(TagSpot { id: b.id, x: (cx - w / 2.0).min(r - w - 4.0).max(l + 4.0).round(), y: top.min(b2 - h - 4.0).max(t + 4.0).round(), w, h });
             }
@@ -971,6 +975,11 @@ fn palette(b: &Brain, skin: &Skin) -> [Color; 5] {
     [[0.0; 4], [t[0], t[1], t[2], 1.0], eye, hex(0xF4A29A), heart]
 }
 
+/// Degrees per second when gravity changes sides and they turn over in the air.
+const ROLL: f64 = 720.0;
+
+fn over(b: &Brain) -> f64 { if b.upside_down() { 180.0 } else { 0.0 } }
+
 fn spring(v: &mut View, b: &Brain, dt: f64) {
     let u = b.unit;
     let mut target = 1.0;
@@ -1088,15 +1097,16 @@ fn draw_particle(gpu: &Gpu, p: &Particle, ui: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, (left, _, right, _): (f32, f32, f32, f32), ui: f32, now: f64, alpha: f64) -> windows::core::Result<()> {
+fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, (left, _, right, floor): (f32, f32, f32, f32), ui: f32, now: f64, alpha: f64) -> windows::core::Result<()> {
     let bubble = v.bubble.as_ref().unwrap();
     let u = b.unit as f32;
     let cx = lerp(v.last.0, v.cur.0, alpha) as f32 - ox;
     let feet = lerp(v.last.1, v.cur.1, alpha) as f32 - oy;
-    let under = b.on_ceiling();    // no room above him up there, so the bubble hangs below
-    let bottom = if under { feet + 2.0 * u } else { feet - sprites::H as f32 * u - 2.0 * u };
     let (pad, r, tail) = (9.0 * ui, 11.0 * ui, 8.0 * ui);
     let (w, h) = (bubble.w + 2.0 * pad, bubble.h + 2.0 * pad);
+    // Upside down, his mouth is at the bottom, and there's no room above him on the ceiling anyway.
+    let under = b.on_ceiling() || (b.upside_down() && feet + 2.0 * u + tail + h + 4.0 <= floor);
+    let bottom = if under { feet + 2.0 * u } else { feet - sprites::H as f32 * u - 2.0 * u };
     let x1 = (cx - w / 2.0).min(right - w - 4.0).max(left + 4.0);
     let (y1, y2) = if under { (bottom + tail, bottom + tail + h) } else { (bottom - tail - h, bottom - tail) };
     let base = if under { y1 + 1.0 } else { y2 - 1.0 };
