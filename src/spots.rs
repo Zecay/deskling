@@ -32,8 +32,16 @@ const KINDS: [(UIA_CONTROLTYPE_ID, &str); 13] = [
     (UIA_SplitButtonControlTypeId, "button"), (UIA_ListItemControlTypeId, "item"), (UIA_TreeItemControlTypeId, "item"), (UIA_SliderControlTypeId, "slider"), (UIA_HeaderItemControlTypeId, "column"),
 ];
 
-/// Looks through the window in front, its open menus and the taskbar. `about` is what you need help with.
-pub fn find(window: HWND, inside: RECT, about: &str) -> Receiver<Vec<Spot>> {
+/// Looks through the window in front on each of these screens, its open menus and the taskbar. `about` is what you need help with.
+pub fn find(places: &[(HWND, RECT)], about: &str) -> Receiver<Vec<Spot>> {
+    let (tell, done) = channel();
+    let most = match places.len() { 0 | 1 => MOST, 2 => 55, _ => 40 };
+    let each: Vec<Receiver<Vec<Spot>>> = places.iter().map(|(w, r)| find_on(*w, *r, about, most)).collect();
+    std::thread::spawn(move || { let _ = tell.send(each.into_iter().flat_map(|r| r.recv().unwrap_or_default()).collect()); });
+    done
+}
+
+fn find_on(window: HWND, inside: RECT, about: &str, most: usize) -> Receiver<Vec<Spot>> {
     let (tell, done) = channel();
     let (window, about) = (window.0 as isize, about.to_string());
     std::thread::spawn(move || unsafe {
@@ -47,16 +55,55 @@ pub fn find(window: HWND, inside: RECT, about: &str) -> Receiver<Vec<Spot>> {
         if spots.len() <= 800 {
             spots.retain(|s| !win::covered((s.area.0 + s.area.2) / 2, (s.area.1 + s.area.3) / 2, s.window));
         }
-        let _ = tell.send(best(spots, &about));
+        let _ = tell.send(best(spots, &about, most));
         if com { CoUninitialize(); }
     });
     done
 }
 
-unsafe fn collect(window: isize, screen: Area) -> Result<Vec<Spot>> {
+unsafe fn reader() -> Result<IUIAutomation> {
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     // An app that hangs shouldn't keep you waiting.
     if let Ok(u) = uia.cast::<IUIAutomation2>() { let _ = (u.SetConnectionTimeout(1200), u.SetTransactionTimeout(2500)); }
+    Ok(uia)
+}
+
+/// What's in one place. It's checked right before something is clicked or typed there. `text` is what's already written in the box that has the keyboard.
+#[derive(Clone, Debug, Default)]
+pub struct There { pub name: String, pub password: bool, pub button: bool, pub text: String }
+
+/// The button at this point, or whatever else is there. Needs COM on this thread.
+pub fn at_point(x: i32, y: i32) -> Option<There> { unsafe { let u = reader().ok()?; there(&u, u.ElementFromPoint(POINT { x, y }).ok()?) } }
+/// What the keyboard goes to right now.
+pub fn focused() -> Option<There> {
+    unsafe {
+        let u = reader().ok()?;
+        let e = u.GetFocusedElement().ok()?;
+        let found = there(&u, e.clone())?;
+        if found.password { return Some(found); }
+        let text = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|v| v.CurrentValue()).map(|t| t.to_string()).unwrap_or_default();
+        Some(There { text, ..found })
+    }
+}
+
+unsafe fn there(uia: &IUIAutomation, e: IUIAutomationElement) -> Option<There> {
+    let name = |e: &IUIAutomationElement| e.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+    let button = |e: &IUIAutomationElement| e.CurrentControlType().is_ok_and(|t| t != UIA_EditControlTypeId && KINDS.iter().any(|k| k.0 == t));
+    let found = There { name: name(&e), password: e.CurrentIsPassword().is_ok_and(|p| p.as_bool()), button: button(&e), text: String::new() };
+    if found.button && !found.name.is_empty() { return Some(found); }
+    // Often it's only the picture or the text inside of the button.
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut up = e;
+    for _ in 0..3 {
+        let Ok(parent) = walker.GetParentElement(&up) else { break };
+        if button(&parent) { let n = name(&parent); return Some(There { name: if n.is_empty() { found.name } else { n }, button: true, ..found }); }
+        up = parent;
+    }
+    Some(found)
+}
+
+unsafe fn collect(window: isize, screen: Area) -> Result<Vec<Spot>> {
+    let uia = reader()?;
     let kinds = KINDS.iter().map(|k| uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(k.0 .0)).map(Some)).collect::<Result<Vec<_>>>()?;
     let (seen, on) = (uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?, uia.CreatePropertyCondition(UIA_IsEnabledPropertyId, &VARIANT::from(true))?);
     let wanted = uia.CreateAndCondition(&uia.CreateAndCondition(&seen, &on)?, &uia.CreateOrConditionFromNativeArray(&kinds)?)?;
@@ -86,7 +133,7 @@ fn spot(name: &str, kind: &'static str, a: Area, screen: Area, window: isize) ->
 }
 
 /// Keeps what fits: first whatever sounds like what you asked about. Then it's in reading order again.
-fn best(mut list: Vec<Spot>, about: &str) -> Vec<Spot> {
+fn best(mut list: Vec<Spot>, about: &str, most: usize) -> Vec<Spot> {
     let words = |t: &str| t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2).map(str::to_lowercase).collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
     list.retain(|s| seen.insert((s.name.clone(), s.area)));
@@ -95,7 +142,7 @@ fn best(mut list: Vec<Spot>, about: &str) -> Vec<Spot> {
     let rank = |s: &Spot| (std::cmp::Reverse(words(&s.name).iter().filter(|w| about.contains(w)).count()), s.kind == "item" || s.kind == "link");
     let mut order: Vec<usize> = (0..list.len()).collect();
     order.sort_by_key(|i| (rank(&list[*i]), *i));
-    order.truncate(MOST);
+    order.truncate(most);
     order.sort_unstable();
     order.into_iter().map(|i| list[i].clone()).collect()
 }
@@ -124,7 +171,7 @@ mod tests {
         list.push(at("Export as PDF".into(), "item", 500));
         list.push(at("Settings".into(), "button", 600));
         list.push(at("Settings".into(), "button", 600));
-        let b = best(list, "how do I export this?");
+        let b = best(list, "how do I export this?", MOST);
         let names: Vec<&str> = b.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(b.len(), MOST);
         assert_eq!((names[0], names[MOST - 2], names[MOST - 1]), ("Mail 0", "Export as PDF", "Settings"));

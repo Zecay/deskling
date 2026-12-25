@@ -88,9 +88,20 @@ Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choo
 - **Pick who:** click the picture on the left to choose one buddy or everyone. Starting with a name works too, like "Pink, come here".
 - **Show them your screen:** press the eye button, or ask "what do you see on my screen?". They ask for permission the first time.
 - **Pick the screen:** the tiny arrow next to the eye chooses which screens they may look at. Otherwise they look at the one you're using. Asking for "my left screen", "my other monitor" or "both screens" works too. They never look at a monitor you keep them off, unless you switch it on there.
-- **Ask where to click:** "where do I click to export this?" puts a glowing frame around the button. "Walk me through it" shows you one step at a time. With Claude, ChatGPT and other online services, "highlight the total" works for any text or picture too. They only point, and you do the clicking. This works best with a strong model, and small ones can point at the wrong thing.
+- **Ask where to click:** "where do I click to export this?" puts a glowing frame around the button. "Walk me through it" shows you one step at a time. With Claude, ChatGPT and other online services, "highlight the total" works for any text or picture too. This works best with a strong model, and small ones can point at the wrong thing.
 
-Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over. That list is fixed, so the model can't open apps or change anything on your PC.
+Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over.
+
+### Let them use your PC
+
+Ask for something like "open Edge" or "go in Roblox and play my game", and a buddy does it for you: they look at your screens, click or type, and look again until it's done. This is **off by default**. The first time you ask, a card asks you to allow it, or you can turn on **May click and type for you** in **Studio > AI chat**.
+
+- **You see it:** the edge of every screen glows, with "Deskling (model name) is using your computer".
+- **You stop it:** press **Esc**, or **Stop** in the talk bar. Use your own mouse or keyboard and they pause until you press **Go on**. They also pause after 40 steps or 15 minutes.
+- **They ask first** before clicking a button like Delete, Buy or Send, or sending a chat message. They recognise these by name, so in games and drawings, where nothing has a readable name, it's up to the model to ask.
+- **Off limits:** command windows, Task Manager, the registry, password managers, password boxes, Claude and Deskling itself.
+
+AI makes mistakes, and text on a web page can try to trick it. So stay and watch, and don't use it for money or anything you can't undo. Pictures of every screen you allow go to the model you chose after each step. Each step takes a few seconds, so it's too slow for fast games. Many online games forbid automated play, so check the rules first. It can't click apps that run as administrator.
 
 ### Use your own account
 
@@ -98,9 +109,9 @@ In **Studio > AI chat**, set **AI runs on** to **My own account** and pick Claud
 
 ### Use your Claude plan
 
-If you have a Claude plan with [Claude Code](https://code.claude.com/docs/en/setup), you don't need a key. Pick **Claude**, set **Connect with** to **My Claude plan**, then press **Open Claude Code**. It opens in its own window. The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. Keep that window open while you chat. You can talk to your buddies in the talk bar, which opens once it's connected, or type right in that window. There too they do tricks, look at your screen, highlight things and show you where to click. In the talk bar a walkthrough goes on by itself after each click. In that window you type "next".
+If you have a Claude plan with [Claude Code](https://code.claude.com/docs/en/setup), you don't need a key. Pick **Claude**, set **Connect with** to **My Claude plan**, then press **Open Claude Code**. It opens in its own window. The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. Keep that window open while you chat. You can talk to your buddies in the talk bar, which opens once it's connected, or type right in that window. There too they do tricks, look at your screen, highlight things and show you where to click. In the talk bar a walkthrough goes on by itself after each click. In that window you type "next". If you allow it, they can use your PC from there too.
 
-Deskling connects through [channels](https://code.claude.com/docs/en/channels), a Claude Code feature that's still a preview. That's why Claude Code warns that Deskling isn't on its approved list each time. In that window, Claude can only speak for your buddies and look at your screen when you ask. Its tools for files and commands and the connectors of your Claude account are switched off. Chatting counts toward your plan's limits.
+Deskling connects through [channels](https://code.claude.com/docs/en/channels), a Claude Code feature that's still a preview. That's why Claude Code warns that Deskling isn't on its approved list each time. In that window, Claude can only speak for your buddies and look at your screen when you ask. Clicking and typing goes through Deskling, and only after you allow it. Its tools for files and commands and the connectors of your Claude account are switched off. Chatting counts toward your plan's limits.
 
 ## Hotkeys
 

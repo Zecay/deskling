@@ -11,6 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -85,6 +86,21 @@ fn owner(hwnd: HWND) -> u32 {
 
 /// One of our own windows.
 pub fn is_ours(window: isize) -> bool { owner(HWND(window as *mut c_void)) == std::process::id() }
+
+/// The file name of the program a window belongs to, in small letters. Store apps live inside a frame of Windows itself.
+pub fn program_of(window: isize) -> String {
+    unsafe {
+        let hwnd = HWND(window as *mut c_void);
+        let inside = FindWindowExW(hwnd, None, w!("Windows.UI.Core.CoreWindow"), None).unwrap_or_default();
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, owner(if inside.0.is_null() { hwnd } else { inside })) else { return String::new() };
+        let mut path = [0u16; 1024];
+        let mut n = path.len() as u32;
+        let found = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(p);
+        if !found { return String::new(); }
+        String::from_utf16_lossy(&path[..n as usize]).rsplit('\\').next().unwrap_or("").to_lowercase()
+    }
+}
 
 /// A window you type commands in, like the one Claude Code runs in.
 pub fn is_terminal(hwnd: HWND) -> bool { matches!(class_name(hwnd).as_str(), "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass" | "mintty" | "org.wezfurlong.wezterm") }

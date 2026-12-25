@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use super::*;
 use crate::accounts;
-use crate::ai::{Answer, Help, Message, Picture, Point, Pull, Question, Speaker, Steps, Trick, Wish};
-use crate::bar::{Card, Input, Line, Look, Mic, Person, Said, View};
+use crate::ai::{Answer, Deed, Help, Message, Need, Picture, Point, Pull, Question, Speaker, Steps, Trick, Wish};
+use crate::bar::{Card, Go, Input, Line, Look, Mic, Person, Said, View};
 use crate::code;
 use crate::ear::{self, Ear, Heard};
 use crate::eyes;
 use crate::gpu::Color;
+use crate::hands::{self, Act, End, Job, Watch};
 use crate::mark::{Mark, What};
 use crate::spots::{self, Spot};
 use crate::who::{self, Hand, To, Which};
@@ -26,16 +27,24 @@ const MARKED: f64 = 25.0;
 /// After a click, the app needs a moment to show what's next.
 const AFTER_CLICK: f64 = 1.2;
 const MOST_STEPS: usize = 40;
+/// After this long they ask whether to go on.
+const MOST_TIME: f64 = 15.0 * 60.0;
+/// After they did something, the app needs a moment too.
+const AFTER_DOING: f64 = 0.7;
+/// This many times in a row without getting anywhere, and they ask you.
+const MOST_MISSES: usize = 4;
+/// They only start when your own hand has been off the mouse and keyboard for this long.
+const CALM: f32 = 0.7;
 /// More pictures than this at once would only make it slow.
 const MOST_SCREENS: usize = 4;
 
 /// What the user was about to do when something was missing.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Wanted { Listen, Look(String), Ask(String), Walk(String) }
+pub(super) enum Wanted { Listen, Look(String), Ask(String), Walk(String), Do(String) }
 
 /// A card in the talk bar that asks for something, or explains what's missing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Notice { NeedsModel, NeedsOllama, OpenOllama, Opening, StayedShut, Loading, MicBlocked, NoMic, MayHear, MayLook, MayWalk, OpenCode, OpeningCode, GetCode }
+pub(super) enum Notice { NeedsModel, NeedsOllama, OpenOllama, Opening, StayedShut, Loading, MicBlocked, NoMic, MayHear, MayLook, MayWalk, MayDo, /** Go ahead with this one thing? */ Sure, OpenCode, OpeningCode, GetCode }
 
 /// A picture of the screen that's being taken, and the question that goes with it.
 pub(super) struct Shot { text: String, sight: Sight, done: Receiver<Option<Vec<Vec<u8>>>>, jpeg: Option<Vec<Vec<u8>>>, search: Option<Receiver<Vec<Spot>>>, spots: Vec<Spot>, since: Instant }
@@ -57,18 +66,51 @@ impl Shot {
     }
 }
 
-/// The monitors they look at, and the window in front there. Pointing at something is always about `area`, the first one.
-pub(super) struct Sight { area: RECT, window: HWND, front: String, shots: Vec<(String, RECT)>, about: String }
+/// The monitors they look at, and the window in front on each. `area`, `window` and `front` are about the first one, or
+/// about the one you're using.
+pub(super) struct Sight { area: RECT, window: HWND, front: String, shots: Vec<(String, RECT)>, fronts: Vec<(HWND, RECT)>, about: String }
+
+/// What was in the last pictures: everything that can be clicked, what part of the desktop each one shows, and the window in front.
+struct Seen { spots: Vec<Spot>, shots: Vec<(String, RECT)>, front: isize }
 
 impl Sight {
     /// The finished pictures with their names.
     fn pictures(&self, jpegs: Vec<Vec<u8>>) -> Vec<code::Shot> { self.shots.iter().map(|s| s.0.clone()).zip(jpegs.into_iter().map(Arc::new)).collect() }
     /// How large the first picture is.
-    fn size(&self) -> (i32, i32) { eyes::fit(self.area.right - self.area.left, self.area.bottom - self.area.top) }
+    fn size(&self) -> (i32, i32) { fit(self.shots.first().map_or(self.area, |s| s.1)) }
+
+    /// What a model gets to know about all of it. `exact` ones can say where something is in pixels.
+    fn help(&self, spots: &[Spot], exact: bool, walk: Option<Steps>) -> Help {
+        let many = self.shots.len() > 1;
+        let on = |s: &Spot| self.shots.iter().find(|x| inside(&x.1, ((s.area.0 + s.area.2) / 2, (s.area.1 + s.area.3) / 2))).map_or("", |x| x.0.as_str());
+        Help {
+            size: exact.then(|| self.size()), screens: if many { self.shots.iter().map(|s| (s.0.clone(), fit(s.1))).collect() } else { Vec::new() },
+            window: if many { String::new() } else { self.front.clone() },
+            spots: spots.iter().map(|s| if many { format!("{} on the {}", s.line(), on(s)) } else { s.line() }).collect(),
+            names: spots.iter().map(|s| s.name.clone()).collect(), walk,
+        }
+    }
 }
 
-/// Showing you how to do something, one step at a time.
-pub(super) struct Walk { goal: String, said: Vec<String>, again: Option<f64> }
+fn fit(r: RECT) -> (i32, i32) { eyes::fit(r.right - r.left, r.bottom - r.top) }
+fn inside(r: &RECT, p: (i32, i32)) -> bool { p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom }
+
+/// Showing you how to do something, one step at a time. With a task they do it themselves.
+pub(super) struct Walk { goal: String, said: Vec<String>, again: Option<f64>, task: Option<Task> }
+
+/// Using your PC for you. The glowing edge, the watch over your own mouse and keyboard, and whatever is being done all end with it.
+struct Task {
+    job: Option<Job>,                    // first, so it lets go of everything before the rest is gone
+    _watch: Watch,
+    glow: Vec<(usize, Mark)>,
+    next: Option<(Vec<Act>, usize)>,     // what to do as soon as your hand is off the mouse, and how much of it you said yes to
+    ask: Option<(String, Vec<Act>, usize)>,     // waiting for your yes
+    paused: bool,
+    line: Option<Line>,                  // what they said last
+    steps: usize,
+    misses: usize,
+    began: f64,
+}
 
 /// The thing you should click, with a frame around it. It moves along with its window.
 struct Aim { mark: Mark, window: isize, corner: Option<(i32, i32)>, typing: bool, until: f64, checked: f64 }
@@ -94,7 +136,7 @@ pub(super) struct Talk {
     aim: Option<Aim>,
     glance: Option<(Shot, code::Back)>,          // a picture that Claude Code asked for
     help: Option<Help>,                          // what could be pointed at in there
-    seen: Option<(Vec<Spot>, RECT, isize)>,      // what could be clicked in the last picture, and where that was
+    seen: Option<Seen>,
     peek: Vec<(usize, bool, Mark)>,              // the frames around the screens they'd look at
     over: Option<(Vec<usize>, f64)>,                  // the pointer has been on its button since then
     held: bool,                                  // the mouse button was down
@@ -205,7 +247,8 @@ impl App {
         self.ai.cancel();
         self.talk.shot = None;
         let taking = self.talk.glance.is_some();      // Claude Code's own window is getting one too
-        if let Some(b) = &mut self.bar { b.waiting = None; if !taking { b.hide_from_pictures(false); } }
+        if let Some(b) = &mut self.bar { b.waiting = None; }
+        if !taking { self.hide_from_pictures(false); }
         for b in self.crew.brains.iter_mut().filter(|b| b.listening) { let _ = b.act("idle"); }
     }
 
@@ -221,6 +264,7 @@ impl App {
             self.deafen();
             self.talk.peek.clear();
         }
+        if away && self.tasking() { self.stop_walk(); }
         if let Some(a) = &self.talk.aim { a.mark.tuck(away); }
         if let Some(b) = &mut self.bar { b.tuck(away); }
     }
@@ -230,6 +274,14 @@ impl App {
         self.talk.aim = None;
         self.talk.peek.clear();
         self.talk.seen = None;
+        if self.tasking() {      // where they wanted to click may be somewhere else now
+            let again = self.now + 1.0;
+            let idle = self.bar.as_ref().is_some_and(|b| b.waiting.is_none());
+            if let Some(w) = &mut self.talk.walk {
+                if let Some(t) = &mut w.task { t.job = None; t.glow.clear(); if t.next.take().is_some() || idle && t.ask.is_none() && !t.paused { w.again = Some(again); } }
+            }
+            self.light_up();
+        }
     }
 
     // ---- asking -------------------------------------------------------------------------
@@ -255,6 +307,8 @@ impl App {
         }
         if self.talk.walk.is_some() { self.walk_talk(&text); return; }
         let hand = if ai::asked_for(called.as_ref().map_or(text.as_str(), |c| c.1.as_str())).is_some() { Hand::No } else { who::wants_a_hand(&text) };
+        if hand == Hand::Do && !look { self.start_task(text); return; }
+        let hand = if hand == Hand::Do { Hand::No } else { hand };
         let mut sight = None;
         if look || hand != Hand::No || who::wants_a_look(&text) {
             match self.sight(who::which_screen(&text), hand != Hand::No) {
@@ -289,8 +343,8 @@ impl App {
     fn take(&mut self, sight: Sight, text: String, help: bool) {
         self.talk.peek.clear();
         self.talk.aim = None;
-        if let Some(b) = &self.bar { b.hide_from_pictures(true); }
-        let search = help.then(|| spots::find(sight.window, sight.area, &text));
+        self.hide_from_pictures(true);
+        let search = help.then(|| spots::find(&sight.fronts, &text));
         self.talk.shot = Some(Shot { text, done: eyes::look(sight.shots.iter().map(|s| s.1).collect()), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() });
     }
 
@@ -300,7 +354,7 @@ impl App {
         let (coat, walk) = (self.coat(i), self.talk.walk.is_some());
         self.attend();
         self.show_card(None);
-        if let Some(b) = &mut self.bar { b.show_views(Vec::new()); b.say(Some(Said { asked, lines: vec![Line { coat, text: why.clone(), trick: String::new(), failed: false }], walk, ..Said::default() })); }
+        if let Some(b) = &mut self.bar { b.show_views(Vec::new()); b.say(Some(Said { asked, lines: vec![Line { coat, text: why.clone(), trick: String::new(), failed: false }], go: if walk { Go::Step } else { Go::No }, ..Said::default() })); }
         if let Some(i) = self.index_of(id) { self.crew.brains[i].answer(&why); }
     }
 
@@ -360,17 +414,29 @@ impl App {
         Ok(self.sight_of(&places, HWND::default()))
     }
 
-    /// These monitors, and the window in front on the first one. `except` is never the one you mean.
+    /// Every screen they may look at, because what you need can be on any of them.
+    fn sight_all(&self) -> Result<Sight, String> {
+        // What you type in is never what it's about.
+        let typing = if win::is_terminal(self.talk.before) { self.talk.before } else { HWND::default() };
+        self.sight(Some(Which::All), false).map(|s| if typing.0.is_null() { s } else { self.sight_of(&self.places(Some(Which::All)), typing) })
+    }
+
+    /// These monitors, and the window in front on each. `except` is never the one you mean.
     fn sight_of(&self, places: &[usize], except: HWND) -> Sight {
         let (area, front) = eyes::target(self.talk.before);
         let rect = |a: (i32, i32, i32, i32)| RECT { left: a.0, top: a.1, right: a.2, bottom: a.3 };
         let shots: Vec<(String, RECT)> = places.iter().filter_map(|i| Some((screens::call(&self.monitors, *i), rect(self.monitors.get(*i)?.area)))).collect();
-        let about = self.about(places);
-        let Some(first) = shots.first().map(|s| s.1) else { return Sight { area, window: self.talk.before, front, shots: vec![("screen".into(), area)], about } };
-        let using = places.contains(&self.here());
-        if using && (first == area || shots.len() > 1) && self.talk.before != except { return Sight { area: first, window: self.talk.before, front, shots, about }; }
-        let window = win::top_window_on(first, except);
-        Sight { area: first, window, front: if window.0.is_null() { String::new() } else { eyes::title(window) }, shots, about }
+        let mut about = self.about(places);
+        let Some(first) = shots.first().map(|s| s.1) else { return Sight { area, window: self.talk.before, front, shots: vec![("screen".into(), area)], fronts: vec![(self.talk.before, area)], about } };
+        let here = self.here();
+        let fronts: Vec<(HWND, RECT)> = places.iter().zip(&shots).map(|(i, s)| (if *i == here && self.talk.before != except { self.talk.before } else { win::top_window_on(s.1, except) }, s.1)).collect();
+        let name = |w: HWND| if w == self.talk.before { front.clone() } else if w.0.is_null() { String::new() } else { eyes::title(w) };
+        if shots.len() > 1 {
+            for (f, s) in fronts.iter().zip(&shots) { let n = name(f.0); if !n.is_empty() { about += &format!(" In front on the {}: \"{n}\".", s.0); } }
+        }
+        // With several of them, the one you're using says the most.
+        let window = if places.contains(&here) && self.talk.before != except { self.talk.before } else { fronts[0].0 };
+        Sight { area: first, window, front: name(window), shots, fronts, about }
     }
 
     /// Which screens these are, and which others there are, so nobody claims to see something that isn't in the picture.
@@ -420,20 +486,254 @@ impl App {
 
     /// Starts showing you how to do it, once you've said that's fine.
     fn begin_walk(&mut self, goal: String) {
-        self.talk.walk = Some(Walk { goal, said: Vec::new(), again: None });
+        self.talk.walk = Some(Walk { goal, said: Vec::new(), again: None, task: None });
         self.walk_on();
+    }
+
+    /// Whether they're using your PC right now.
+    pub(super) fn tasking(&self) -> bool { self.talk.walk.as_ref().is_some_and(|w| w.task.is_some()) }
+    fn task(&mut self) -> Option<&mut Task> { self.talk.walk.as_mut()?.task.as_mut() }
+
+    /// Does it for you, if that's switched on. If not, a card explains what it means and offers it.
+    fn start_task(&mut self, goal: String) {
+        match self.may_look(&goal, Hand::Do) {
+            None => {}
+            Some(false) => { self.wait_for(Said { asked: goal.clone(), more: true, ..Said::default() }); self.question(goal, None, None); }      // asking explains what's wrong
+            Some(true) => {
+                self.show_card(None);
+                self.end_walk();
+                // Nobody touches anything unless Esc works.
+                let Some(watch) = Watch::new() else { self.refuse(goal, "Windows won't let me notice your Esc key right now, so I'd rather not touch anything.".into()); return };
+                self.talk.walk = Some(Walk { goal, said: Vec::new(), again: None, task: Some(Task { job: None, _watch: watch, glow: Vec::new(), next: None, ask: None, paused: false, line: None, steps: 0, misses: 0, began: self.now }) });
+                self.light_up();
+                self.walk_on();
+            }
+        }
+    }
+
+    /// The glowing edge around every monitor, with who it is.
+    fn light_up(&mut self) {
+        let what = self.using();
+        let glow: Vec<(usize, Mark)> = self.monitors.iter().enumerate().zip(what).filter_map(|((i, m), what)| Some((i, Mark::new(self.ui, what, m.area, m.area.1).ok()?))).collect();
+        if let Some(t) = self.task() { t.glow = glow; }
+        if let Some(b) = &self.bar { b.raise(); }
+    }
+
+    /// What the edge says on each monitor. The talk bar never covers it.
+    fn using(&self) -> Vec<What> {
+        let w = self.wish();
+        let model = match self.doer(true) {
+            Some(_) if w.source == code::SOURCE => { let m = code::MODELS.iter().find(|m| **m == w.model).unwrap_or(&code::MODELS[0]); format!("Claude {}{}", m[..1].to_uppercase(), &m[1..]) }
+            Some(d) => d.model,
+            None => "AI".into(),
+        };
+        let model = if model.chars().count() > 40 { format!("{}…", model.chars().take(39).collect::<String>()) } else { model };
+        let bar = self.bar.as_ref().map(|b| b.line());
+        self.monitors.iter().map(|m| {
+            let low = bar.is_some_and(|(x, y)| x >= m.area.0 && x < m.area.2 && y >= m.area.1 && y < (m.area.1 + m.area.3) / 2);
+            What::Using { text: format!("Deskling ({model}) is using your computer"), note: "Press Esc to stop".into(), low, foot: m.area.3 - m.work.3 }
+        }).collect()
+    }
+
+    fn hide_from_pictures(&self, hide: bool) {
+        if let Some(b) = &self.bar { b.hide_from_pictures(hide); }
+        for (_, m) in self.talk.walk.iter().filter_map(|w| w.task.as_ref()).flat_map(|t| &t.glow) { m.hide_from_pictures(hide); }
+    }
+
+    /// The place on the desktop that a model means, and what it's called if it's in the list.
+    fn place_of(&self, p: Point) -> Result<((i32, i32), String), String> {
+        let seen = self.talk.seen.as_ref().ok_or("There's no picture anymore")?;
+        if let Point::Spot(n) = p {
+            let s = n.checked_sub(1).and_then(|n| seen.spots.get(n)).ok_or(format!("There's no number {n} in the list"))?;
+            return Ok((((s.area.0 + s.area.2) / 2, (s.area.1 + s.area.3) / 2), s.line()));
+        }
+        let (Point::At(_, _, screen) | Point::Box { screen, .. }) = p else { return Err(String::new()) };
+        if screen.is_none() && seen.shots.len() > 1 { return Err(format!("Say which screen you mean, such as [click {} 640 380]", seen.shots[0].0.trim_end_matches(" screen"))); }
+        let a = self.shot_at(screen).ok_or("That screen isn't in the pictures")?;
+        let (x, y) = match p {
+            Point::At(x, y, _) => (x, y),
+            Point::Box { sides: [l, t, r, b], pixels, .. } => { let (w, h) = if pixels { fit(a) } else { (1, 1) }; ((l + r) / 2.0 / w as f32, (t + b) / 2.0 / h as f32) }
+            Point::Spot(_) => return Err(String::new()),
+        };
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) { return Err("That place isn't in the picture".into()); }
+        let at = |lo: i32, hi: i32, v: f32| (lo + ((hi - lo) as f32 * v) as i32).clamp(lo, hi - 1);
+        Ok(((at(a.left, a.right, x), at(a.top, a.bottom, y)), String::new()))
+    }
+
+    /// The part of the desktop on this picture. Without a name it's the first one.
+    fn shot_at(&self, screen: Option<Which>) -> Option<RECT> {
+        let shots = &self.talk.seen.as_ref()?.shots;
+        let Some(w) = screen else { return Some(shots.first()?.1) };
+        let a = self.monitors.get(screens::find(&self.monitors, w, self.here())?)?.area;
+        shots.iter().map(|s| s.1).find(|r| (r.left, r.top, r.right, r.bottom) == a)
+    }
+
+    /// Turns what a model asked for into what's really done, with a short note about it for the next step.
+    fn acts(&self, deeds: &[Deed]) -> Result<(Vec<Act>, String), String> {
+        let (mut acts, mut notes) = (Vec::new(), Vec::new());
+        for d in deeds.iter().take(hands::AT_ONCE) {
+            let called = |p: &Point, n: String, at: (i32, i32)| if n.is_empty() { match p { Point::Box { .. } | Point::At(..) => "a place in the picture".to_string(), Point::Spot(_) => format!("{at:?}") } } else { n };
+            let (act, note) = match d {
+                Deed::Click { at, right, twice } => {
+                    let (p, name) = self.place_of(*at)?;
+                    let n = format!("{} {}", if *right { "right clicked" } else if *twice { "double clicked" } else { "clicked" }, called(at, name.clone(), p));
+                    (Act::Click { at: p, right: *right, twice: *twice, name }, n)
+                }
+                Deed::Drag { from, to } => (Act::Drag { from: self.place_of(*from)?.0, to: self.place_of(*to)?.0 }, "dragged something".into()),
+                Deed::Scroll { at, up } => (Act::Scroll { at: match at { Some(p) => Some(self.place_of(*p)?.0), None => self.talk.seen.as_ref().and_then(|s| win::place_of(s.front)).map(|c| (c.0 + 200, c.1 + 200)).filter(|c| self.monitors.iter().any(|m| c.0 > m.area.0 && c.0 < m.area.2 && c.1 > m.area.1 && c.1 < m.area.3)) }, up: *up }, format!("scrolled {}", if *up { "up" } else { "down" })),
+                Deed::Type(t) => (Act::Type(t.clone()), format!("typed \"{}\"", t.chars().take(80).collect::<String>())),
+                Deed::Keys { keys, secs } => (Act::Keys { keys: hands::keys(keys)?, secs: *secs }, if *secs > 0.2 { format!("held {keys} for {secs} seconds") } else { format!("pressed {keys}") }),
+                Deed::Wait(s) => (Act::Wait(*s), format!("waited {s} seconds")),
+            };
+            acts.push(act);
+            notes.push(note);
+        }
+        Ok((acts, notes.join(", ")))
+    }
+
+    /// One step of a task came back: do it, ask you first, or stop.
+    fn task_answer(&mut self, a: Answer) {
+        let coat = self.index_of(a.buddy).map_or([1.0; 4], |i| self.coat(i));
+        if let Some(b) = &mut self.bar { b.waiting = None; }
+        let reply = match a.result { Ok(r) => r, Err(problem) => return self.pause_task(problem, true) };
+        self.attend();
+        if let Some(i) = self.index_of(a.buddy) { let _ = self.crew.brains[i].act("idle"); self.crew.brains[i].answer(&reply.text); }
+        let line = Line { coat, text: reply.text.clone(), trick: String::new(), failed: false };
+        if reply.done || reply.doing.stuck {
+            let Some(goal) = self.talk.walk.as_ref().map(|w| w.goal.clone()) else { return };
+            self.end_walk();
+            if let Some(b) = &mut self.bar { b.say(Some(Said { asked: goal.clone(), lines: vec![line], ..Said::default() })); }
+            if reply.done { if let Some(i) = self.index_of(a.buddy) { let _ = self.crew.brains[i].act("happy"); } }
+            self.keep_in_mind(a.buddy, format!("(I asked you to do this on my PC.) {goal}"), reply.text);
+            return;
+        }
+        let made = if reply.doing.deeds.is_empty() && !reply.doing.ask { Err("You didn't use a tag, so nothing happened. Start with one, such as [click 7], or with [done]".to_string()) } else { self.acts(&reply.doing.deeds) };
+        let now = self.now;
+        let (acts, note) = match made {
+            Ok(m) => m,
+            Err(why) => return self.miss(&why),
+        };
+        let Some(w) = &mut self.talk.walk else { return };
+        w.said.push(if note.is_empty() { reply.text.clone() } else { format!("You {note}. (\"{}\")", reply.text) });
+        let Some(t) = &mut w.task else { return };
+        t.line = Some(line);
+        t.steps += 1;
+        if reply.doing.ask {
+            let all = acts.len();
+            t.ask = Some((if note.is_empty() { reply.text } else { format!("{} (Next: they {})", reply.text, note.replace("clicked", "click").replace("pressed", "press").replace("typed", "type").replace("dragged", "drag").replace("scrolled", "scroll").replace("waited", "wait")) }, acts, all));
+            self.show_task(false);
+            self.show_card(Some(Notice::Sure));
+            return;
+        }
+        if t.steps >= MOST_STEPS || now - t.began > MOST_TIME {
+            t.next = None;
+            return self.pause_task("I've been at this for a while. Should I go on?".into(), false);
+        }
+        t.next = Some((acts, 0));
+        self.show_task(false);
+    }
+
+    /// That didn't lead anywhere, so they look again and know why.
+    fn miss(&mut self, why: &str) {
+        let again = self.now + 0.3;
+        let Some(w) = &mut self.talk.walk else { return };
+        w.said.push(format!("(That didn't work: {}.)", why.trim_end_matches('.')));
+        let Some(t) = &mut w.task else { return };
+        t.misses += 1;
+        if t.misses >= MOST_MISSES { let why = format!("I'm not getting any further: {}.", why.trim_end_matches('.')); return self.pause_task(why, false); }
+        w.again = Some(again);
+        self.show_task(true);
+    }
+
+    /// They wait until you press Go on.
+    fn pause_task(&mut self, why: String, failed: bool) {
+        let Some((id, coat)) = self.bar.as_ref().and_then(|b| Some((b.buddy, self.coat(self.index_of(b.buddy)?)))) else { return };
+        let Some(w) = &mut self.talk.walk else { return };
+        w.again = None;
+        let Some(t) = &mut w.task else { return };
+        t.job = None;
+        t.next = None;
+        t.paused = true;
+        t.line = Some(Line { coat, text: why.clone(), trick: String::new(), failed });
+        self.show_task(false);
+        if let Some(i) = self.index_of(id) { let _ = self.crew.brains[i].act("idle"); self.crew.brains[i].answer(&why); }
+    }
+
+    /// Shows in the talk bar where they are with it.
+    fn show_task(&mut self, more: bool) {
+        let Some(w) = &self.talk.walk else { return };
+        let Some(t) = &w.task else { return };
+        let said = Said { asked: format!("Step {}: {}", t.steps.max(1), w.goal), looked: true, lines: t.line.iter().cloned().collect(), more, go: if t.paused { Go::Paused } else { Go::Busy } };
+        if let Some(b) = &mut self.bar { b.say(Some(said)); }
+    }
+
+    /// Runs while they use your PC: stops when you say so, and does what comes next.
+    fn task_step(&mut self) {
+        if !self.tasking() { return; }
+        if hands::escaped() { self.stop_walk(); return; }
+        let w = self.wish();
+        if !self.doer(true).is_some_and(|d| w.allows("hands", &d.source) && w.allows("screen", &d.source)) { self.stop_walk(); return; }      // switched off meanwhile
+        if let Some((x, y)) = hands::in_the_way() { let r = (30.0 * self.ui) as i32; if let Some(b) = &mut self.bar { b.make_way((x - r, y - r, x + r, y + r)); } }
+        let what = self.using();
+        let (now, back) = (self.now, self.talk.before.0 as isize);
+        let asking = self.talk.notice == Some(Notice::Sure);
+        let Some(t) = self.task() else { return };
+        for ((_, m), what) in t.glow.iter_mut().zip(what) { m.say(what); m.step(); }
+        if t.ask.is_some() && !asking { self.show_card(Some(Notice::Sure)); return; }
+        if t.job.is_none() && hands::calm() > CALM { if let Some((acts, sure)) = t.next.take() { t.job = Some(Job::new(acts, sure, back)); } }
+        let Some(end) = t.job.as_ref().and_then(Job::poll) else { return };
+        t.job = None;
+        match end {
+            End::Done => {
+                t.misses = 0;
+                if let Some(w) = &mut self.talk.walk { w.again = Some(now + AFTER_DOING); }
+                self.show_task(true);
+            }
+            End::Interrupted if hands::escaped() => self.stop_walk(),
+            End::Interrupted => self.pause_task("You took over, so I'm waiting.".into(), false),
+            End::Refused(why) => self.miss(&why),
+            End::Yours(what) => self.pause_task(what, false),
+            End::Ask { what, left } => { t.ask = Some((format!("They want to {what}. Is that okay?"), left, 1)); self.show_card(Some(Notice::Sure)); }
+        }
+    }
+
+    /// Your yes to one thing.
+    fn sure(&mut self) {
+        self.show_card(None);
+        let now = self.now;
+        let Some(w) = &mut self.talk.walk else { return };
+        let Some(t) = &mut w.task else { return };
+        let Some((_, acts, sure)) = t.ask.take() else { return };
+        if acts.is_empty() { w.said.push("(They said yes.)".into()); w.again = Some(now); } else { t.next = Some((acts, sure)); }
     }
 
     /// Looks at how it is now and asks for the next step.
     fn walk_on(&mut self) {
-        let Some((goal, n)) = self.talk.walk.as_mut().map(|w| { w.again = None; (w.goal.clone(), w.said.iter().filter(|s| !s.starts_with('(')).count() + 1) }) else { return };
         if self.bar.as_ref().map_or(true, |b| b.waiting.is_some()) { return; }
+        let Some(w) = &mut self.talk.walk else { return };
+        w.again = None;
+        let goal = w.goal.clone();
+        if let Some(t) = &mut w.task {
+            if t.job.is_some() || t.next.is_some() || t.ask.is_some() { return; }
+            if std::mem::take(&mut t.paused) { t.misses = 0; t.steps = t.steps.min(1); t.began = self.now; }
+            return match self.sight_all() {
+                Ok(s) => {
+                    self.attend();
+                    self.show_task(true);
+                    if let Some(b) = &mut self.bar { b.waiting = Some(Instant::now()); }
+                    self.take(s, goal, true);
+                }
+                Err(why) => self.pause_task(why, false),
+            };
+        }
+        let n = w.said.iter().filter(|s| !s.starts_with('(')).count() + 1;
         let asked = format!("Step {n}: {goal}");
-        match self.sight(who::which_screen(&goal), true) {
+        // Without a name it can be on any screen, so they look at all of them.
+        match if who::which_screen(&goal).is_some() { self.sight(who::which_screen(&goal), false) } else { self.sight_all() } {
             Ok(s) => {
                 self.attend();
                 self.show_card(None);
-                self.wait_for(Said { asked, looked: true, more: true, walk: true, ..Said::default() });
+                self.wait_for(Said { asked, looked: true, more: true, go: Go::Step, ..Said::default() });
                 self.take(s, goal, true);
             }
             Err(why) => self.refuse(asked, why),
@@ -443,7 +743,8 @@ impl App {
     /// Something you said in the middle of it.
     fn walk_talk(&mut self, text: &str) {
         let t = text.trim().trim_end_matches(['.', '!']).to_lowercase();
-        if ["stop", "cancel", "quit", "never mind", "nevermind", "basta", "stop it"].contains(&t.as_str()) { self.stop_walk(); return; }
+        if ["stop", "cancel", "quit", "never mind", "nevermind", "basta", "stop it", "ferma", "fermati"].contains(&t.as_str()) { self.stop_walk(); return; }
+        if let Some(t) = self.task() { t.job = None; t.next = None; if t.ask.take().is_some() { self.show_card(None); } }
         if !["next", "next step", "done", "ok", "okay", "go on", "continue", "avanti", "fatto"].contains(&t.as_str()) {
             if let Some(w) = &mut self.talk.walk { w.said.push(format!("(They said: {})", text.trim())); }
         }
@@ -458,18 +759,27 @@ impl App {
 
     /// The Stop button, or Esc.
     fn stop_walk(&mut self) {
+        let task = self.talk.walk.as_ref().filter(|w| w.task.is_some()).map(|w| w.goal.clone());
         self.end_walk();
         self.stop_answer();
+        if self.talk.notice == Some(Notice::Sure) { self.show_card(None); }
         if let Some(b) = &mut self.bar { b.say(None); }
+        if let Some(goal) = task { self.refuse(goal, "Okay, I stopped.".into()); }
     }
 
     /// Marks the thing to click. The buddy comes over and stands next to it, never on top of it.
     fn point(&mut self, p: Point, id: u32) {
-        let Some((spots, screen, front)) = &self.talk.seen else { return };
-        let (screen, front) = (*screen, *front);
+        let Some(seen) = &self.talk.seen else { return };
+        let front = seen.front;
+        let which = match p { Point::Spot(_) => None, Point::At(_, _, w) | Point::Box { screen: w, .. } => w };
+        let screen = match p {
+            Point::Spot(n) => n.checked_sub(1).and_then(|n| seen.spots.get(n)).and_then(|s| seen.shots.iter().find(|x| inside(&x.1, ((s.area.0 + s.area.2) / 2, (s.area.1 + s.area.3) / 2)))).map(|x| x.1),
+            _ => self.shot_at(which),
+        };
+        let Some(screen) = screen.or(seen.shots.first().map(|s| s.1)) else { return };
         let (area, window, typing, round) = match p {
-            Point::Spot(n) => { let Some(s) = n.checked_sub(1).and_then(|n| spots.get(n)) else { return }; (s.area, s.window, s.is_box(), false) }
-            Point::Box { sides, pixels } => {
+            Point::Spot(n) => { let Some(s) = n.checked_sub(1).and_then(|n| seen.spots.get(n)) else { return }; (s.area, s.window, s.is_box(), false) }
+            Point::Box { sides, pixels, .. } => {
                 let (w, h) = (screen.right - screen.left, screen.bottom - screen.top);
                 let (pw, ph) = if pixels { eyes::fit(w, h) } else { (1, 1) };
                 let across = |v: f32| screen.left + (v / pw as f32 * w as f32).round() as i32;
@@ -480,11 +790,12 @@ impl App {
                 let window = win::window_at((l + r) / 2, (t + b) / 2);
                 ((l, t, r, b), if window != 0 && !win::is_ours(window) { window } else { front }, false, false)
             }
-            Point::At(x, y) => {
+            Point::At(x, y, _) => {
                 let r = (28.0 * self.ui) as i32;
                 let at = |lo: i32, hi: i32, t: f32| (lo + ((hi - lo) as f32 * t) as i32).clamp(lo + r, (hi - r).max(lo + r));
                 let (x, y) = (at(screen.left, screen.right, x), at(screen.top, screen.bottom, y));
-                ((x - r, y - r, x + r, y + r), front, false, true)
+                let window = win::window_at(x, y);
+                ((x - r, y - r, x + r, y + r), if window != 0 && !win::is_ours(window) { window } else { front }, false, true)
             }
         };
         let Ok(mark) = Mark::new(self.ui, What::Click { round }, area, screen.top) else { return };
@@ -520,10 +831,10 @@ impl App {
                     _ => {}
                 }
             }
-            if clicked && !a.typing { if let Some(w) = &mut self.talk.walk { w.again = Some(self.now + AFTER_CLICK); } }
+            if clicked && !a.typing { if let Some(w) = self.talk.walk.as_mut().filter(|w| w.task.is_none()) { w.again = Some(self.now + AFTER_CLICK); } }
             if clicked || gone { self.talk.aim = None; }
         }
-        let ready = !down && self.bar.as_ref().is_some_and(|b| b.waiting.is_none());
+        let ready = (!down || self.tasking()) && self.bar.as_ref().is_some_and(|b| b.waiting.is_none());
         if ready && self.talk.walk.as_ref().and_then(|w| w.again).is_some_and(|t| self.now >= t) { self.walk_on(); }
     }
 
@@ -536,6 +847,7 @@ impl App {
         match self.doer(true) {
             _ if self.ai.code_shut(&w) => notice = Some(self.missing_code()),
             Some(_) if hand == Hand::Walk => notice = Some(Notice::MayWalk),      // asked every time, because it's more than one picture
+            Some(d) if hand == Hand::Do && !(w.allows("hands", &d.source) && w.allows("screen", &d.source)) => notice = Some(Notice::MayDo),
             Some(d) if w.allows("screen", &d.source) => return Some(true),
             Some(_) => notice = Some(Notice::MayLook),
             None if w.online() && self.ai.known.account.is_none() => if !self.ai.connecting { return Some(false); },      // asking explains what's wrong
@@ -543,7 +855,7 @@ impl App {
             None => notice = Some(self.missing_model()),
         }
         self.talk.resume = notice.is_none();
-        self.talk.after = Some(if hand == Hand::Walk { Wanted::Walk(text.to_string()) } else { Wanted::Look(text.to_string()) });
+        self.talk.after = Some(match hand { Hand::Walk => Wanted::Walk(text.to_string()), Hand::Do => Wanted::Do(text.to_string()), _ => Wanted::Look(text.to_string()) });
         self.show_card(notice);
         None
     }
@@ -641,8 +953,8 @@ impl App {
     }
 
     fn card(&self, n: Notice) -> Card {
-        let looking = matches!(self.talk.after, Some(Wanted::Look(_) | Wanted::Walk(_)));
-        let what = match self.talk.after { Some(Wanted::Look(_) | Wanted::Walk(_)) => "look at your screen", Some(Wanted::Listen) => "hear you", _ => "answer you" };
+        let looking = matches!(self.talk.after, Some(Wanted::Look(_) | Wanted::Walk(_) | Wanted::Do(_)));
+        let what = match self.talk.after { Some(Wanted::Look(_) | Wanted::Walk(_) | Wanted::Do(_)) => "look at your screen", Some(Wanted::Listen) => "hear you", _ => "answer you" };
         let doer = self.doer(looking);
         let (company, model) = doer.as_ref().map_or(("", ""), |d| (d.company.as_str(), d.model.as_str()));
         let mut progress = None;
@@ -668,6 +980,11 @@ impl App {
                 let who = if doer.as_ref().is_some_and(|d| d.online) { format!("sent to {company}") } else { format!("read by {model} on your PC") };
                 (format!("Want them to show you, step by step? They look at your screen again after every step, until it's done or you press Stop. The pictures and the names of the buttons are {who}. Deskling never saves them."), &["Start", "Not now"])
             }
+            Notice::MayDo => {
+                let who = if doer.as_ref().is_some_and(|d| d.online) { format!("sent to {company}") } else { format!("read by {model} on your PC") };
+                (format!("Let them click and type for you? They move your mouse and look at your screens after every step. The pictures are {who}.\n\nAI makes mistakes, so stay and watch. The edge of your screens glows while they're busy, and Esc stops them right away. You can switch this off again in Studio."), &["Allow it", "Not now"])
+            }
+            Notice::Sure => (self.talk.walk.as_ref().and_then(|w| w.task.as_ref()?.ask.as_ref()).map(|a| a.0.clone()).unwrap_or_default(), &["Go on", "Stop"]),
             Notice::OpenCode => ("They talk through your Claude Code, but it isn't connected. Open it now? Keep its window open while you chat.".into(), &["Open Claude Code", "Not now"]),
             Notice::OpeningCode => ("Claude Code is opening in its own window. The first time, it asks you a few things there. After that it connects by itself.".into(), &["Never mind"]),
             Notice::GetCode => ("They talk through Claude Code, but it isn't on this PC yet. It's a free app from Anthropic that you sign in to with your Claude plan.".into(), &["Get Claude Code", "Not now"]),
@@ -679,6 +996,7 @@ impl App {
 
     fn press_card(&mut self, button: usize) {
         let Some(n) = self.talk.notice else { return };
+        if n == Notice::Sure { if button == 0 { self.sure(); } else { self.stop_walk(); } return; }
         if button > 0 {
             if n == Notice::Loading { self.ai.stop_download(); }
             self.never_mind();
@@ -703,6 +1021,13 @@ impl App {
                 self.show_card(None);
                 if let Some(Wanted::Walk(goal)) = self.talk.after.take() { self.begin_walk(goal); }
             }
+            Notice::MayDo => {
+                if let Some(d) = self.doer(true) { for what in ["hands", "screen"] { self.settings.allow(what, &d.source, true); } }
+                self.save_at = Some(Instant::now());
+                self.show_card(None);
+                self.go_on();
+            }
+            Notice::Sure => {}
             Notice::NeedsOllama => { win::open_page("https://ollama.com/download"); self.never_mind(); }
             Notice::MicBlocked => { win::open_page("ms-settings:privacy-microphone"); self.show_card(None); }
             Notice::NoMic => { win::open_page("ms-settings:sound"); self.show_card(None); }
@@ -718,7 +1043,8 @@ impl App {
 
     /// Puts the card away. What you typed goes back into the text box, so it isn't lost.
     fn never_mind(&mut self) {
-        if let (Some(Wanted::Ask(text) | Wanted::Look(text) | Wanted::Walk(text)), Some(b)) = (self.talk.after.take(), &mut self.bar) { if b.text().is_empty() && text != WHAT_IS_THIS { b.set_text(&text); } }
+        if self.talk.notice == Some(Notice::Sure) { self.stop_walk(); return; }
+        if let (Some(Wanted::Ask(text) | Wanted::Look(text) | Wanted::Walk(text) | Wanted::Do(text)), Some(b)) = (self.talk.after.take(), &mut self.bar) { if b.text().is_empty() && text != WHAT_IS_THIS { b.set_text(&text); } }
         self.show_card(None);
     }
 
@@ -734,6 +1060,7 @@ impl App {
             Some(Wanted::Listen) => self.talk.wants_ear = true,
             Some(Wanted::Look(text)) => self.ask(text, true),
             Some(Wanted::Ask(text) | Wanted::Walk(text)) => self.ask(text, false),
+            Some(Wanted::Do(text)) => self.start_task(text),
             None => {}
         }
     }
@@ -775,6 +1102,7 @@ impl App {
         if self.bar.is_none() { if self.talk.aim.is_some() { self.aim_step(); } return; }
         self.note_front();
         self.shot_step();
+        self.task_step();
         self.aim_step();
         if !self.bar_inputs() { return; }
         let Some(id) = self.bar.as_ref().map(|b| b.buddy) else { return };
@@ -837,6 +1165,13 @@ impl App {
         let mut r = ai::typed_reply(&words, &text, help.as_ref().unwrap_or(&Help::default()));
         if help.is_none() { r.point = None; }
         let (id, coat) = (self.crew.brains[i].id, self.coat(i));
+        if r.need == Some(Need::Hands) && !asked.is_empty() {
+            self.crew.brains[i].answer(&r.text);
+            if self.tasking() || self.bar.as_ref().is_some_and(|b| b.waiting.is_some()) { return; }
+            self.open_bar_for(id, all, false);
+            self.start_task(asked);
+            return;
+        }
         if let Some(b) = self.bar.as_mut().filter(|b| b.waiting.is_none() && !asked.is_empty()) {
             if self.talk.walk.is_none() { b.say(Some(Said { asked, looked: help.is_some(), lines: vec![Line { coat, text: r.text.clone(), trick: r.trick.map(|t| t.label()).unwrap_or_default(), failed: false }], ..Said::default() })); }
         }
@@ -852,7 +1187,20 @@ impl App {
     /// Claude Code wants to see your screen, because you asked it to. The same switches count.
     fn glance(&mut self, asked: String, screen: &str, show: bool, back: code::Back) {
         let no = |why: &str| code::show(back, Err(why));
-        if !self.settings.ai || !self.wish().allows("screen", code::SOURCE) { return no("They haven't allowed this yet. Tell them to switch on \"May look at your screen\" in Studio, on the AI chat page."); }
+        if !self.settings.ai { return no("They haven't switched this on."); }
+        if !self.wish().allows("screen", code::SOURCE) {
+            // One click is easier than looking for the switch in Studio.
+            let busy = self.bar.as_ref().is_some_and(|b| b.waiting.is_some());
+            if let Some((i, all)) = self.meant(&asked).filter(|_| !busy && self.wish().source == code::SOURCE && !asked.is_empty()) {
+                let id = self.crew.brains[i].id;
+                self.open_bar_for(id, all, false);
+                self.talk.after = Some(Wanted::Look(asked));
+                self.show_card(Some(Notice::MayLook));
+                return no("They haven't allowed this yet. A card in the talk bar asks them right now. Say that they can press Allow there, and that you'll look then.");
+            }
+            return no("They haven't allowed this yet. Tell them to switch on \"May look at your screen\" in Studio, on the AI chat page.");
+        }
+        if self.tasking() { return no("You already got a picture of every screen. Call look with only the question number."); }
         if self.talk.glance.is_some() || self.talk.shot.is_some() { return no("Another picture is being taken right now. Try again in a moment."); }
         self.note_front();
         let show = show || who::wants_a_hand(&asked) != Hand::No;
@@ -869,7 +1217,7 @@ impl App {
         self.talk.aim = None;
         if let Some((i, _)) = self.meant(&asked) { let _ = self.crew.brains[i].act("think"); }
         if let Some(b) = &mut self.bar { b.hide_from_pictures(true); b.looked(); }
-        let search = show.then(|| spots::find(sight.window, sight.area, &asked));
+        let search = show.then(|| spots::find(&sight.fronts, &asked));
         self.talk.glance = Some((Shot { text: asked, done: eyes::look(sight.shots.iter().map(|s| s.1).collect()), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() }, back));
     }
 
@@ -887,12 +1235,10 @@ impl App {
         let Some(jpeg) = s.jpeg.take().filter(|_| ok) else { return code::show(back, Err("The picture didn't work. Tell them to try again.")) };
         let pictures = s.sight.pictures(jpeg);
         let mut msg = format!("Their screen right now. {}", s.sight.about.replace(" my ", " their ").replace("but I'd have to ask for that one, or for both screens", "with screen set to its name or to \"both\", if that's what they mean"));
-        if pictures.len() == 1 {
-            let help = Help { size: Some(s.sight.size()), window: s.sight.front.clone(), spots: s.spots.iter().map(Spot::line).collect(), names: s.spots.iter().map(|x| x.name.clone()).collect(), walk: None };
-            msg += &help.note();
-            self.talk.seen = Some((s.spots, s.sight.area, s.sight.window.0 as isize));
-            self.talk.help = Some(help);
-        } else { msg += " To highlight something, look again at just that screen first."; }
+        let help = s.sight.help(&s.spots, true, None);
+        msg += &help.note();
+        self.talk.seen = Some(Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize });
+        self.talk.help = Some(help);
         code::show(back, Ok((&msg, &pictures)));
     }
 
@@ -901,7 +1247,7 @@ impl App {
         let Some(s) = &mut self.talk.shot else { return };
         let had = s.jpeg.is_some();
         let ready = s.ready();
-        if !had && (s.jpeg.is_some() || ready == Some(false)) { if let Some(b) = &self.bar { b.hide_from_pictures(false); } }
+        if !had && (s.jpeg.is_some() || ready == Some(false)) { self.hide_from_pictures(false); }
         if ready.is_none() { return; }
         let Some(s) = self.talk.shot.take() else { return };
         let Some(jpeg) = s.jpeg else {
@@ -911,14 +1257,12 @@ impl App {
         };
         let asked_where = who::wants_a_hand(&s.text) != Hand::No || self.talk.walk.is_some();
         let exact = self.wish().online();
-        let help = asked_where.then(|| Help {
-            size: exact.then(|| s.sight.size()),
-            window: s.sight.front.clone(), spots: s.spots.iter().map(Spot::line).collect(), names: s.spots.iter().map(|x| x.name.clone()).collect(),
-            walk: self.talk.walk.as_ref().map(|w| Steps { goal: w.goal.clone(), said: w.said.clone() }),
-        });
-        self.talk.seen = help.is_some().then_some((s.spots, s.sight.area, s.sight.window.0 as isize));
+        let steps = self.talk.walk.as_ref().map(|w| Steps { goal: w.goal.clone(), said: w.said.clone(), hands: w.task.is_some() });
+        let help = asked_where.then(|| s.sight.help(&s.spots, exact, steps));
+        self.talk.seen = help.is_some().then(|| Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize });
         let shots = s.sight.pictures(jpeg);
-        self.question(s.text, Some(Picture { shots, front: s.sight.front, about: s.sight.about }), help);
+        let front = if shots.len() > 1 { String::new() } else { s.sight.front };
+        self.question(s.text, Some(Picture { shots, front, about: s.sight.about }), help);
     }
 
     /// Handles what was clicked and typed. False means the bar was closed.
@@ -1010,6 +1354,7 @@ impl App {
             else if self.ai.known.choose(&w).is_some_and(|m| ai::runs_online(m.1)) { " (this model runs online)".into() } else { String::new() };
         let hint = match mic {
             _ if waiting => "Thinking... Esc to stop".to_string(),
+            Mic::Off if self.tasking() => "Tell them something, or press Esc to stop".into(),
             Mic::Off if self.talk.walk.is_some() => "Do it, or tell them what's wrong".into(),
             _ if self.talk.wants_ear => "Getting ready to listen...".into(),
             Mic::Writing => "Writing down what you said...".into(),
@@ -1029,10 +1374,18 @@ impl App {
         if a.asleep && (shut || self.ai.can_wake(&self.wish())) {      // one click fixes this, and then they answer after all
             if let Some(b) = &mut self.bar { b.waiting = None; b.say(None); }
             for b in self.crew.brains.iter_mut().filter(|b| b.listening) { let _ = b.act("idle"); }
-            let walk = self.talk.walk.take().map(|w| w.goal);
-            self.talk.after = Some(match walk { Some(goal) => Wanted::Walk(goal), None if a.looked => Wanted::Look(a.asked), None => Wanted::Ask(a.asked) });
+            let walk = self.talk.walk.take().map(|w| (w.goal, w.task.is_some()));
+            self.talk.after = Some(match walk { Some((goal, true)) => Wanted::Do(goal), Some((goal, false)) => Wanted::Walk(goal), None if a.looked => Wanted::Look(a.asked), None => Wanted::Ask(a.asked) });
             let n = if shut { self.missing_code() } else { self.missing_model() };
             self.show_card(Some(n));
+            return;
+        }
+        if self.tasking() { self.task_answer(a); return; }
+        // They need to see your screen for this, or you want something done. Either way it needs your permission first.
+        if let Some(need) = a.result.as_ref().ok().and_then(|r| r.need).filter(|n| *n == Need::Hands || !a.looked) {
+            if let Some(b) = &mut self.bar { b.say(None); }
+            self.stop_answer();
+            match need { Need::Look => self.ask(a.asked, true), Need::Hands => self.start_task(a.asked) }
             return;
         }
         let coat = self.index_of(a.buddy).map_or([1.0; 4], |i| self.coat(i));
@@ -1067,18 +1420,22 @@ impl App {
             }
             return;
         }
-        let talk = self.talk.history.entry(a.buddy).or_default();
-        talk.push(Message { mine: false, text: if a.looked { format!("(I showed you a picture of my screen.) {}", a.asked) } else { a.asked } });
-        talk.push(Message { mine: true, text: reply.tagged() });
-        let extra = talk.len().saturating_sub(ai::REMEMBER);
-        talk.drain(..extra);
-        let brains = &self.crew.brains;
-        self.talk.history.retain(|id, _| brains.iter().any(|b| b.id == *id));
+        self.keep_in_mind(a.buddy, if a.looked { format!("(I showed you a picture of my screen.) {}", a.asked) } else { a.asked }, reply.tagged());
         let Some(trick) = reply.trick else { return };
         // Told to everyone at once, they all do it. One drawing or firework is enough though.
         let together = all && a.last && matches!(trick, Trick::Act(_) | Trick::Come);
         let who: Vec<u32> = self.crew.brains.iter().filter(|b| b.id == a.buddy || (together && b.listening)).map(|b| b.id).collect();
         for id in who { self.do_trick(trick, id); }
+    }
+
+    fn keep_in_mind(&mut self, id: u32, asked: String, said: String) {
+        let talk = self.talk.history.entry(id).or_default();
+        talk.push(Message { mine: false, text: asked });
+        talk.push(Message { mine: true, text: said });
+        let extra = talk.len().saturating_sub(ai::REMEMBER);
+        talk.drain(..extra);
+        let brains = &self.crew.brains;
+        self.talk.history.retain(|id, _| brains.iter().any(|b| b.id == *id));
     }
 
     fn do_trick(&mut self, trick: Trick, id: u32) {

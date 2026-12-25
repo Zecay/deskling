@@ -3,7 +3,8 @@
 //! You open Claude Code yourself, signed in with your own plan. It starts a tiny second copy of Deskling (`--link`), which
 //! passes messages along: what you say goes in as a "channel" message, and the answer comes back through a tool.
 //! You can also type right in that window: then Claude uses the same tools without a question number, and we do it all the same.
-//! In that window Claude may use no tools except these two, so it can't touch your files or run anything.
+//! In that window Claude may use no tools except these two, so it can't touch your files or run anything by itself. If you allow
+//! clicking and typing, its answers can ask for that, and `hands` decides what's really done.
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -140,8 +141,10 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
         let mut meta = json!({"question": id, "buddy": plain(s.buddy)});
         if !s.style.trim().is_empty() { meta["personality"] = json!(plain(s.style)); }
         if !s.pictures.is_empty() { meta["picture"] = json!("yes"); }
+        // Small models sometimes only write the answer in their own window, where nobody hears it.
+        let remind = if s.pictures.is_empty() { "" } else { "\n\n(First call look with this question number, then pass your answer to the answer tool, tags and all, also when it's [done]. What you only write in this window isn't heard.)" };
         let (line, window) = h.lines.last()?;
-        window.send(json!({"ask": {"content": s.text, "meta": meta}}).to_string()).ok()?;
+        window.send(json!({"ask": {"content": format!("{}{remind}", s.text), "meta": meta}}).to_string()).ok()?;
         h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line });
         Some(id)
     }).ok_or(Trouble::Unreachable)?;
@@ -166,7 +169,8 @@ fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
     let late = json!({"ok": false, "msg": "They're no longer waiting for that question. If they typed this right in this window, call the tool again without a question number."});
     let Some(open) = h.asked.get(&id) else { return Some(late) };
     Some(match call["what"].as_str() {
-        Some("look") if !open.pictures.is_empty() && call["screen"].as_str().map_or(true, |s| s.trim().is_empty()) => with_pictures("Their screen right now", &open.pictures),
+        // Several pictures are all the screens it may see, so naming one doesn't need another look.
+        Some("look") if open.pictures.len() > 1 || !open.pictures.is_empty() && call["screen"].as_str().map_or(true, |s| s.trim().is_empty()) => with_pictures("Their screen right now", &open.pictures),
         // It understood better than we did that this is about the screen, or it wants to see another one.
         Some("look") => { let mut mine_too = call.clone(); mine_too["asked"] = json!(open.text); return if away { Some(json!({"ok": false, "msg": NOBODY})) } else { typed_there(h, mine, &mine_too) }; }
         Some("answer") => {
@@ -252,7 +256,8 @@ fn connection(exe: &str, port: u16) -> Value {
     json!({"mcpServers": {NAME: me}})
 }
 
-/// No tools of its own, only our two (`dontAsk` refuses all others, such as connectors from your account), and none of your other settings: a misheard sentence can't do any damage.
+/// No tools of its own, only our two (`dontAsk` refuses all others, such as connectors from your account), and none of your other settings.
+/// Clicking and typing goes through our answer tool too, and only works after you allowed it.
 fn arguments(model: &str) -> String {
     let model = MODELS.iter().find(|m| **m == model).unwrap_or(&MODELS[0]);
     format!("--model {model} --effort low --tools \"\" --permission-mode dontAsk --allowedTools mcp__{NAME}__answer,mcp__{NAME}__look --setting-sources project,local --system-prompt-file {RULES} --dangerously-load-development-channels server:{NAME}")
@@ -349,7 +354,7 @@ fn tools() -> Value {
     let asked = json!({"type": "string", "description": "Only without a question number: what they typed, word for word"});
     json!([
         {"name": "answer", "description": "Says this out loud as the buddy, in its speech bubble. Use it exactly once for every message.",
-         "inputSchema": {"type": "object", "properties": {"question": question, "text": {"type": "string", "description": "What the buddy says, starting with a [tag] if there is one"}, "asked": asked}, "required": ["text"]}},
+         "inputSchema": {"type": "object", "properties": {"question": question, "text": {"type": "string", "description": "What the buddy says, starting with its [tags] if there are any"}, "asked": asked}, "required": ["text"]}},
         {"name": "look", "description": "Shows you the user's screen as it is right now, and tells you how to highlight things on it. Only use it when what they just said or typed is about their screen.",
          "inputSchema": {"type": "object", "properties": {"question": question, "asked": asked,
              "screen": {"type": "string", "description": "Only if they have several and mean a certain one: \"left\", \"right\", \"other\", a number, or \"both\" to see all of them at once"},
@@ -459,7 +464,9 @@ mod tests {
         });
         assert_eq!(ask(&said(true), &go), Ok("[wave] Hello!".into()));
         let (q, picture, late, done) = answers.join().unwrap();
-        assert_eq!((q["ask"]["content"].as_str(), q["ask"]["meta"]["buddy"].as_str(), q["ask"]["meta"]["picture"].as_str()), (Some("hi <there>"), Some("Bean the best"), Some("yes")));
+        let text = q["ask"]["content"].as_str().unwrap();
+        assert!(text.starts_with("hi <there>\n\n(") && text.contains("answer tool"), "{text}");
+        assert_eq!((q["ask"]["meta"]["buddy"].as_str(), q["ask"]["meta"]["picture"].as_str()), (Some("Bean the best"), Some("yes")));
         assert_eq!((picture["picture"].as_str(), picture["reply"].as_u64()), (Some("AQID"), Some(1)));
         assert_eq!((late["ok"].as_bool(), done["ok"].as_bool()), (Some(false), Some(true)));
         // Its window was closed, which happened when the thread above ended.

@@ -72,7 +72,20 @@ pub struct Look { pub hint: String, pub coats: Vec<Color>, pub frame: usize, pub
 
 /// The last thing said to them, and what came back so far. `more` means someone is still thinking.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Said { pub asked: String, pub looked: bool, pub lines: Vec<Line>, pub more: bool, /** Part of a walkthrough, with buttons to go on or stop. */ pub walk: bool }
+pub struct Said { pub asked: String, pub looked: bool, pub lines: Vec<Line>, pub more: bool, /** The buttons below it. */ pub go: Go }
+
+/// What you can press while they show you something, or do it for you.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Go { #[default] No, Step, Busy, Paused }
+
+impl Go {
+    fn buttons(self) -> &'static [&'static str] { match self { Go::No => &[], Go::Step => &["Next step", "Stop"], Go::Busy => &["Stop"], Go::Paused => &["Go on", "Stop"] } }
+}
+
+impl Said {
+    /// The buttons that are there right now. Stopping them always works.
+    fn buttons(&self) -> &'static [&'static str] { if self.more && self.go != Go::Busy { &[] } else { self.go.buttons() } }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub failed: bool }
 
@@ -86,8 +99,6 @@ pub struct View { pub name: String, pub note: String, pub on: bool }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Arrow, Who, Chip(usize), Grip }
-
-const WALK: [&str; 2] = ["Next step", "Stop"];
 
 /// How many people fit in the list. The rest are still there under Everyone.
 pub const MOST_PEOPLE: usize = 15;
@@ -297,6 +308,12 @@ impl Layer {
         }
     }
 
+    /// Makes what's already shown more or less see-through.
+    pub fn fade(&self, strength: f32) {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (strength.clamp(0.0, 1.0) * 255.0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
+        unsafe { let _ = UpdateLayeredWindow(self.hwnd, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA); }
+    }
+
     /// Puts the finished picture on screen, in one go with its position and size.
     pub fn show(&self, at: (i32, i32), size: (i32, i32), strength: f32) {
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (strength.clamp(0.0, 1.0) * 255.0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -451,7 +468,7 @@ impl Bar {
     }
     /// The last step was said, so there's nothing to go on with.
     pub fn walk_over(&mut self) {
-        if let Some(s) = &mut self.said { s.walk = false; }
+        if let Some(s) = &mut self.said { s.go = Go::No; }
         self.dirty = true;
         self.laid = None;
         self.let_go();
@@ -509,7 +526,7 @@ impl Bar {
             }
             (Below::Screens, _) => (0..self.views.len()).map(|i| (12.0 * k, (34.0 + 48.0 * i as f32) * k, (WIDTH as f32 - 24.0) * k, 44.0 * k)).collect(),
             (Below::Talk, _) => match &self.said {
-                Some(s) if s.walk && !s.more => flow(&WALK.map(|t| wide(t, 34.0)), 20.0 * k, self.lines(s).last().map_or(33.0 * k, |l| l.1 + l.2) + 12.0 * k, right, 32.0 * k, 9.0 * k),
+                Some(s) if !s.buttons().is_empty() => flow(&s.buttons().iter().map(|t| wide(t, 34.0)).collect::<Vec<_>>(), 20.0 * k, self.lines(s).last().map_or(33.0 * k, |l| l.1 + l.2) + 12.0 * k, right, 32.0 * k, 9.0 * k),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -541,7 +558,7 @@ impl Bar {
             at
         }).collect()
     }
-    fn many(&self, said: &Said) -> bool { said.lines.len() > 1 || (said.more && !said.lines.is_empty()) }
+    fn many(&self, said: &Said) -> bool { said.lines.len() > 1 || ((said.more || said.go == Go::Busy) && !said.lines.is_empty()) }
 
     /// How tall the part below the text should be.
     fn wanted(&self) -> f32 {
@@ -553,7 +570,7 @@ impl Bar {
             (Below::Who, _) => under(if self.others > 0 { 32.0 } else { 14.0 }),
             (Below::Card, _) => under(14.0),
             (Below::Screens, _) => under(12.0),
-            (Below::Talk, Some(s)) if s.walk && !s.more && !self.chips.is_empty() => under(14.0),
+            (Below::Talk, Some(s)) if !s.buttons().is_empty() && !self.chips.is_empty() => under(14.0),
             (_, Some(s)) if !s.lines.is_empty() => {
                 let end = self.lines(s).last().map_or(0.0, |l| l.1 + l.2);
                 end + if s.more { 34.0 } else { 19.0 } * k
@@ -691,7 +708,7 @@ impl Bar {
             Zone::Eye => Input::Eye,
             Zone::Who => Input::Who,
             Zone::Arrow => Input::Screens,
-            Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), Below::Screens => Input::Screen(i), Below::Talk => if i == 0 { Input::Next } else { Input::Stop }, _ => Input::Idea(i) },
+            Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), Below::Screens => Input::Screen(i), Below::Talk => if self.said.as_ref().is_some_and(|s| s.buttons().get(i) != Some(&"Stop")) { Input::Next } else { Input::Stop }, _ => Input::Idea(i) },
             Zone::Grip | Zone::Nothing => return None,
         })
     }
@@ -708,6 +725,9 @@ impl Bar {
         for h in [self.glow.hwnd, self.plate.hwnd, self.hwnd] { unsafe { let _ = ShowWindow(h, if away { SW_HIDE } else { SW_SHOWNOACTIVATE }); } }
         if !away { self.raise(); }
     }
+
+    /// Where its text line is.
+    pub fn line(&self) -> (i32, i32) { self.middle() }
 
     /// The middle of its text line, which decides what monitor it's on.
     fn middle(&self) -> (i32, i32) { (self.at.0 + px(WIDTH) / 2, self.at.1 + self.row_top() + px(ROW) / 2) }
@@ -1052,10 +1072,11 @@ impl Bar {
                     }
                     p.text(&l.text, &p.f.body, *x, top + y, w - 20.0 * k - x, h + 2.0, if l.failed { BAD } else { INK });
                 }
-                if said.walk && !said.more {
-                    for (i, (c, name)) in self.chips.iter().zip(WALK).enumerate() {
+                let buttons = said.buttons();
+                if !buttons.is_empty() {
+                    for (i, (c, name)) in self.chips.iter().zip(buttons).enumerate() {
                         let (y, hot) = (top + c.1, self.lit[5 + i]);
-                        if i == 0 { p.accent(c.0, y, c.2, c.3, 9.0 * k, hot); } else {
+                        if i == 0 && *name != "Stop" { p.accent(c.0, y, c.2, c.3, 9.0 * k, hot); } else {
                             p.fill(c.0, y, c.2, c.3, 9.0 * k, mix(RAISED, HOVER, hot));
                             p.edge(c.0, y, c.2, c.3, 9.0 * k, EDGE, k);
                         }
@@ -1063,10 +1084,11 @@ impl Bar {
                     }
                 }
                 if said.more {
-                    let y = spots.last().map_or(46.0 * k, |l| l.1 + l.2 + 18.0 * k);
-                    self.dots(p, 24.0 * k, top + y, t);
+                    // Next to the Stop button if there is one, or else below the text.
+                    let (x, y) = match self.chips.first() { Some(c) if !buttons.is_empty() => (c.0 + c.2 + 20.0 * k, c.1 + c.3 / 2.0), _ => (24.0 * k, spots.last().map_or(46.0 * k, |l| l.1 + l.2 + 18.0 * k)) };
+                    self.dots(p, x, top + y, t);
                     let slow = said.lines.is_empty() && self.waiting.is_some_and(|w| w.elapsed().as_secs() >= 8);
-                    if slow { p.text("Still thinking. The first time can take a minute.", &p.f.small, 64.0 * k, top + 38.0 * k, w - 84.0 * k, 18.0 * k, MUTED); }
+                    if slow && buttons.is_empty() { p.text("Still thinking. The first time can take a minute.", &p.f.small, 64.0 * k, top + 38.0 * k, w - 84.0 * k, 18.0 * k, MUTED); }
                 }
             }
         }

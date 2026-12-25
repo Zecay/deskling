@@ -158,7 +158,10 @@ fn compact(text: String) -> String {
 fn with_channel(c: u32, shift: u32, value: u32) -> u32 { (c & !(0xFF << shift)) | ((value & 0xFF) << shift) }
 
 /// A typed number waiting for "are you sure?", because it's past the normal range.
-struct Ask { id: u32, value: f64, title: String, shown: String, range: String }
+struct Ask { id: u32, value: f64, head: &'static str, text: String, note: &'static str, yes: &'static str }
+
+/// The question before they may click and type. Sliders have their own numbers, which start at 1.
+const HANDS: u32 = u32::MAX;
 
 #[derive(Default)]
 struct Numbers { typing: Option<(u32, String)>, ask: Option<Ask>, apply: Option<(u32, f64)> }
@@ -406,7 +409,11 @@ impl Ui<'_> {
                         *v = value;
                         self.changed = true;
                     } else {
-                        self.nums.ask = Some(Ask { id, value, title: title.to_string(), shown: show(value), range: format!("{} to {}", show(range.0), show(range.1)) });
+                        self.nums.ask = Some(Ask {
+                            id, value, head: "Outside the normal range", yes: "Use it anyway",
+                            text: format!("{title} will be set to {}. The normal range is {} to {}.", show(value), show(range.0), show(range.1)),
+                            note: "Buddies may fly off, jitter or act strangely. You can always use Reset.",
+                        });
                     }
                 }
             }
@@ -425,17 +432,18 @@ impl Ui<'_> {
         self.blocked = false;
         self.top = 0.0;
         self.fill(0.0, 0.0, WIDTH * k, HEIGHT * k, 0.0, [0.0, 0.0, 0.0, 0.64]);
-        let (w, h) = (440.0 * k, 218.0 * k);
+        let (tall, low) = (self.f.measure(&ask.text, &self.f.body, 392.0 * k).1, self.f.measure(ask.note, &self.f.small, 392.0 * k).1);
+        let (w, h) = (440.0 * k, 150.0 * k + tall + low);
         let (x, y) = ((WIDTH * k - w) / 2.0, (HEIGHT * k - h) / 2.0);
         for i in (1..=10).rev() { let s = i as f32 * 3.0 * k; self.fill(x - s, y - s + 6.0 * k, w + 2.0 * s, h + 2.0 * s, 14.0 * k + s, [0.0, 0.0, 0.0, 0.035]); }
         self.shade(x, y, w, h, 14.0 * k, CARD, PANEL);
         self.edge(x, y, w, h, 14.0 * k, EDGE, k);
-        self.text("Outside the normal range", &self.f.title, x + 24.0 * k, y + 18.0 * k, w - 48.0 * k, 36.0 * k, INK);
-        self.text(&format!("{} will be set to {}. The normal range is {}.", ask.title, ask.shown, ask.range), &self.f.body, x + 24.0 * k, y + 62.0 * k, w - 48.0 * k, 44.0 * k, INK);
-        self.text("Buddies may fly off, jitter or act strangely. You can always use Reset.", &self.f.small, x + 24.0 * k, y + 110.0 * k, w - 48.0 * k, 36.0 * k, MUTED);
+        self.text(ask.head, &self.f.title, x + 24.0 * k, y + 18.0 * k, w - 48.0 * k, 36.0 * k, INK);
+        self.text(&ask.text, &self.f.body, x + 24.0 * k, y + 62.0 * k, w - 48.0 * k, tall + 4.0 * k, INK);
+        self.text(ask.note, &self.f.small, x + 24.0 * k, y + 70.0 * k + tall, w - 48.0 * k, low + 4.0 * k, MUTED);
         let bw = (w - 58.0 * k) / 2.0;
         let cancel = self.button(x + 24.0 * k, y + h - 58.0 * k, bw, "Cancel", false);
-        let accept = self.button(x + 34.0 * k + bw, y + h - 58.0 * k, bw, "Use it anyway", true);
+        let accept = self.button(x + 34.0 * k + bw, y + h - 58.0 * k, bw, ask.yes, true);
         let keys = if live { self.input.chars.as_slice() } else { &[] };
         if accept || keys.contains(&'\r') {
             self.nums.apply = Some((ask.id, ask.value));
@@ -1552,7 +1560,7 @@ fn claude_code(ui: &mut Ui, s: &mut Settings, ai: &Ai, out: &mut Out) {
         ui.note("No key needed. Claude Code opens in its own window, signed in with your plan. Keep that window open while you chat.", MUTED);
         ui.note("The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. It also warns every time that Deskling isn't on Anthropic's list, because this part of Claude Code is still a preview.", MUTED);
     }
-    ui.note("Claude can only speak for your buddies in that window, and look at your screen when you ask. Everything else is switched off: files, commands and the connectors of your Claude account.", MUTED);
+    ui.note("In that window, Claude can only speak for your buddies, and look at your screen when you ask. It can click and type for you too, but only if you switch that on below. Everything else is off: files, commands and the connectors of your Claude account.", MUTED);
     ui.note("This runs online: Anthropic gets what you say to your buddies, and it counts toward your plan's limits. Claude Code keeps its own history of the chat on your PC.", WAIT);
 }
 
@@ -1586,7 +1594,25 @@ fn senses(ui: &mut Ui, s: &mut Settings, ai: &Ai, w: &ai::Wish, out: &mut Out) {
             let was = on;
             let reader = if d.online { format!("sent to {}", d.company) } else { format!("read by {} on this PC", d.model) };
             ui.toggle("May look at your screen", &format!("One picture, only when you ask. It's {reader} and never saved"), &mut on);
-            if on != was { s.allow("screen", &d.source, on); }
+            if on != was {
+                s.allow("screen", &d.source, on);
+                if !on { s.allow("hands", &d.source, false); }      // nobody clicks blindfolded
+            }
+            if ui.nums.apply.is_some_and(|a| a.0 == HANDS) {      // you said yes to the question below
+                ui.nums.apply = None;
+                for what in ["hands", "screen"] { s.allow(what, &d.source, true); }
+                ui.changed = true;
+            }
+            let was = w.allows("hands", &d.source) && on;
+            let mut hands = was;
+            ui.toggle("May click and type for you", "Ask for something, such as \"open Edge\", and they do it step by step. Esc stops them", &mut hands);
+            if hands && !was {
+                ui.nums.ask = Some(Ask {
+                    id: HANDS, value: 1.0, head: "Let them use your PC?", yes: "Allow it",
+                    text: format!("When you ask for something, they move your mouse and type, like someone sitting at your PC. They look at your screens after every step. The pictures are {reader}."),
+                    note: "AI makes mistakes, so stay and watch. A glowing edge shows when they're busy, and Esc stops them right away. They're told to ask before they buy, send or delete something, but don't count on it. Command windows, password managers and password boxes are off limits.",
+                });
+            } else if was && !hands { s.allow("hands", &d.source, false); }
         }
         None => light_row(ui, "They can't see your screen. That needs a model that can see, such as Gemma 4.", WAIT),
     }

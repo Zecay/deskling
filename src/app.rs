@@ -554,7 +554,7 @@ impl App {
     fn place_grab(&mut self) {
         let (cx, cy) = self.last_cursor;
         // Studio and the taskbar always win: a giant buddy must never block the way to turn him off.
-        let reserved = self.marked(cx, cy) || self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
+        let reserved = self.tasking() || self.marked(cx, cy) || self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
             || self.platforms.iter().filter(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2).map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) < cy
                 && self.platforms.iter().any(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2);
         let above = self.studio.as_ref().filter(|st| st.is_on_top()).map_or(HWND_TOPMOST, Studio::hwnd);
@@ -1323,7 +1323,8 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool, softwar
             next_busy = t + 1.0;
             app.note_crew();
             let own = app.screen.as_ref().map_or([0; 6], |s| app.own_windows(s));
-            let hide = app.user_hidden || (bench.is_none() && win::busy_fullscreen(&own));
+            // While they play your game for you, they stay.
+            let hide = app.user_hidden || (bench.is_none() && !app.tasking() && win::busy_fullscreen(&own));
             app.set_hidden(hide);
         }
         if app.hidden {              // a fullscreen game is running: use nothing, but still answer Claude

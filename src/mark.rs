@@ -1,4 +1,5 @@
-//! Marks drawn over your screen: a glowing frame around the thing to click, or around the monitor they'd look at.
+//! Marks drawn over your screen: a glowing frame around the thing to click, around the monitor they'd look at, or around
+//! every monitor while they use your PC.
 //! Clicks go straight through them.
 use std::time::Instant;
 
@@ -24,6 +25,8 @@ pub enum What {
     Click { round: bool },
     /// A whole monitor, with a line of text.
     Screen { text: String, open: bool },
+    /// They're using your PC. `low` puts the text at the bottom, `foot` pixels above the edge.
+    Using { text: String, note: String, low: bool, foot: i32 },
 }
 
 pub struct Mark { layer: Layer, fonts: Fonts, k: f32, pub what: What, pub area: Area, below: bool, born: Instant, drawn: Instant }
@@ -52,18 +55,29 @@ impl Mark {
 
     /// The window's corner and size.
     fn frame(what: &What, a: Area, k: f32) -> ((i32, i32), (i32, i32)) {
-        let (x, y) = match what { What::Click { .. } => ((HALO * k) as i32, (ABOVE * k) as i32), What::Screen { .. } => (0, 0) };
+        let (x, y) = match what { What::Click { .. } => ((HALO * k) as i32, (ABOVE * k) as i32), _ => (0, 0) };
         ((a.0 - x, a.1 - y), (a.2 - a.0 + 2 * x, a.3 - a.1 + 2 * y))
     }
 
     /// Called every step while it's shown.
     pub fn step(&mut self) {
         let big = (self.area.2 - self.area.0) as i64 * (self.area.3 - self.area.1) as i64 > CALM;
+        if matches!(self.what, What::Using { .. }) && self.drawn.elapsed().as_millis() >= 50 {
+            // It breathes by getting a bit more see-through, which costs next to nothing.
+            self.drawn = Instant::now();
+            self.layer.fade(0.80 + 0.20 * (self.born.elapsed().as_secs_f32() * 2.6).cos());
+        }
         let moving = matches!(self.what, What::Click { .. }) && !big;
         if !moving || self.drawn.elapsed().as_millis() < 32 { return; }
         self.drawn = Instant::now();
         self.paint();
     }
+
+    /// Changes what it says.
+    pub fn say(&mut self, what: What) { if what != self.what { self.what = what; self.paint(); } }
+
+    /// Not part of a picture that's being taken.
+    pub fn hide_from_pictures(&self, hide: bool) { unsafe { let _ = SetWindowDisplayAffinity(self.layer.hwnd, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }); } }
 
     /// Out of sight while something fills the screen.
     pub fn tuck(&self, away: bool) { unsafe { let _ = ShowWindow(self.layer.hwnd, if away { SW_HIDE } else { SW_SHOWNOACTIVATE }); } }
@@ -116,6 +130,22 @@ impl Mark {
                 p.edge(bx, by, bw, bh, bh / 2.0, alpha(c, 0.8), 1.4 * k);
                 p.text(if *open { icon::EYE } else { icon::CROSS }, &p.f.icon, bx + 12.0 * k, by + 5.0 * k, 32.0 * k, 32.0 * k, if *open { ACCENT_HI } else { MUTED });
                 p.text(text, &p.f.body, bx + 46.0 * k, by + 10.0 * k, tw + 4.0 * k, 24.0 * k, INK);
+            }
+            What::Using { text, note, low, foot } => {
+                for i in 0..42 {
+                    let s = i as f32 * 2.0 * k;
+                    p.edge(s, s, w - 2.0 * s, h - 2.0 * s, 10.0 * k, alpha(ACCENT, 0.62 * (1.0 - i as f32 / 42.0).powi(2)), 2.0 * k);
+                }
+                p.edge(0.0, 0.0, w, h, 10.0 * k, ACCENT, 6.0 * k);
+                let (tw, nw) = (p.f.measure(text, &p.f.body, 1e5).0, p.f.measure(note, &p.f.small, 1e5).0);
+                let (bw, bh) = (tw + nw + 74.0 * k, 38.0 * k);
+                let (bx, by) = (((w - bw) / 2.0).round(), if *low { h - *foot as f32 - bh - 16.0 * k } else { 16.0 * k }.round());
+                p.fill(bx, by + 2.0 * k, bw, bh, bh / 2.0, [0.0, 0.0, 0.0, 0.35]);
+                p.fill(bx, by, bw, bh, bh / 2.0, rgb(0x17171E));
+                p.edge(bx, by, bw, bh, bh / 2.0, ACCENT, 1.6 * k);
+                p.dot(bx + 21.0 * k, by + bh / 2.0, 5.0 * k, ACCENT);
+                p.text(text, &p.f.body, bx + 36.0 * k, by + 8.0 * k, tw + 4.0 * k, 24.0 * k, INK);
+                p.text(note, &p.f.small, bx + tw + 52.0 * k, by + 10.0 * k, nw + 4.0 * k, 20.0 * k, MUTED);
             }
         });
         self.layer.show(at, size, 1.0);
