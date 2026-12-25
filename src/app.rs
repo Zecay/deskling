@@ -205,6 +205,10 @@ struct App {
     monitors: Vec<Monitor>,
     rooms: Vec<Room>,            // where buddies may go
     platforms: Vec<Platform>,
+    /// The monitors with a game or video over everything, the taskbar too.
+    full: Vec<(i32, i32, i32, i32)>,
+    /// That game takes every click.
+    gaming: bool,
     next_id: u32,
     rng: Rng,
     now: f64,
@@ -420,12 +424,19 @@ impl App {
         // Asked again every time, because a taskbar can move or hide.
         let mut now = screens::quick();
         for m in &mut now { if let Some(known) = self.monitors.iter().find(|k| k.area == m.area) { m.id.clone_from(&known.id); } }
+        // Nobody sees the taskbar or other windows there, so the floor is all the way down.
+        self.full = now.iter().map(|m| m.area).filter(|a| win::filled(*a)).collect();
+        for m in &mut now { if self.full.contains(&m.area) { m.work = m.area; } }
+        self.gaming = !self.full.is_empty() && win::game_runs();
+        if !self.full.is_empty() { win::above_all(screen.overlay); }
         let floors: Vec<(f64, f64, f64)> = screens::floors(&screens::open(&now, &self.settings.closed_screens)).into_iter().map(|f| ((f.0 as f64).max(l), (f.1 as f64).min(r), f.2 as f64)).collect();
         let mut list: Vec<Platform> = floors.iter().enumerate().map(|(i, f)| Platform { key: i as i64, x1: f.0, x2: f.1, y: f.2, kind: Kind::Floor }).collect();
         if list.is_empty() { list.push(Platform { key: 0, x1: l, x2: r, y: b, kind: Kind::Floor }); }
         let wide = 40.0 * self.unit_for(self.scale);
         for e in win::window_edges(&own, (t + 70.0 * self.ui) as i32, b as i32) {
             if !e.taskbar && !self.settings.tune.windows { continue; }
+            let mid = (e.left + e.right) / 2;
+            if self.full.iter().any(|a| a.0 <= mid && mid < a.2 && a.1 <= e.top && e.top < a.3) { continue; }
             // Only the part in an area they may use, and with room above it to stand.
             let y = e.top as f64;
             let part = |r: &Room| ((e.left as f64).max(r.0), (e.right as f64).min(r.2));
@@ -554,7 +565,8 @@ impl App {
     fn place_grab(&mut self) {
         let (cx, cy) = self.last_cursor;
         // Studio and the taskbar always win: a giant buddy must never block the way to turn him off.
-        let reserved = self.tasking() || self.marked(cx, cy) || self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
+        // So does a game that looks around with the mouse: a buddy who walks past the middle must never catch a shot.
+        let reserved = self.tasking() || self.gaming || (!self.full.is_empty() && win::pointer_hidden()) || self.marked(cx, cy) || self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
             || self.platforms.iter().filter(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2).map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) < cy
                 && self.platforms.iter().any(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2);
         let above = self.studio.as_ref().filter(|st| st.is_on_top()).map_or(HWND_TOPMOST, Studio::hwnd);
@@ -1274,7 +1286,7 @@ pub fn run(opt: Options) -> i32 {
         inbox, running: true, crew: Crew::new(seed), props: Props::default(), screen, settings, settings_path,
         max_buddies: opt.max_buddies.clamp(1, MAX_BUDDIES), base_max: opt.max_buddies.clamp(1, MAX_BUDDIES),
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
-        bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), monitors: Vec::new(), rooms: Vec::new(), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
+        bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), monitors: Vec::new(), rooms: Vec::new(), platforms: Vec::new(), full: Vec::new(), gaming: false, next_id: 0, rng: Rng::new(seed ^ 0xABCD),
         now: 0.0, next_platforms: 0.0, next_keys: 0.0, taskbars: [0; 4], key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
         pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, talk: talk::Talk::default(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
@@ -1324,10 +1336,10 @@ fn main_loop(app: &mut App, bench: Option<Vec<usize>>, bench_menu: bool, softwar
             app.note_crew();
             let own = app.screen.as_ref().map_or([0; 6], |s| app.own_windows(s));
             // While they play your game for you, they stay.
-            let hide = app.user_hidden || (bench.is_none() && !app.tasking() && win::busy_fullscreen(&own));
+            let hide = app.user_hidden || (bench.is_none() && !app.settings.over_full && !app.tasking() && win::busy_fullscreen(&own));
             app.set_hidden(hide);
         }
-        if app.hidden {              // a fullscreen game is running: use nothing, but still answer Claude
+        if app.hidden {              // you hid them, or a fullscreen game is running: use nothing, but still answer Claude
             app.drain();
             last = frame_start;
             acc = 0.0;

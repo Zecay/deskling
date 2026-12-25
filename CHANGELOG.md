@@ -17,6 +17,7 @@
 - Ask a buddy to dance, do a backflip, draw a heart, start fireworks or come over, and they do it.
 - Describe your buddies' personality in your own words. Each one remembers your conversation until Deskling closes.
 - Choose which monitors your buddies can use: **Studio > World** shows your screens with the buddies moving on them. Click a screen to keep them off it, along with their bubbles, rockets and other effects, even when there are thousands.
+- Buddies now stay on top of full-screen games and videos. Turn off **Studio > World > Show on top of full-screen apps** to hide them there, like before. Clicks always go to the game when it hides the pointer.
 - New icons in the menu, in the colour of their section.
 - New switch to keep buddies off your windows: turn off **Walk on windows** in **Studio > World**, and they fall past your apps, down to the taskbar.
 - With negative gravity, buddies stay upside down while you hold or throw them, and turn over in the air when gravity changes sides.

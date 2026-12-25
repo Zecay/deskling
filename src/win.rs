@@ -47,7 +47,51 @@ pub fn last_input() -> (u32, f64) {
     }
 }
 
-/// A fullscreen game, video or presentation is running, so the buddies should get out of the way.
+/// A game that uses the whole screen in its own way. It may not even show anything on top of it, so clicks are always for the game.
+pub fn game_runs() -> bool { unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) } }
+
+/// The app in front hides the pointer, like a game you look around in with the mouse. (With touch or a pen it's only "suppressed".)
+pub fn pointer_hidden() -> bool {
+    let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut c).is_ok() && c.flags.0 == 0 }
+}
+
+/// Whether something fills this whole monitor, the taskbar's place too. That's whatever comes first from the front: such a window, or the taskbar.
+pub fn filled(area: (i32, i32, i32, i32)) -> bool {
+    let area = RECT { left: area.0, top: area.1, right: area.2, bottom: area.3 };
+    let mut full = false;
+    front_to_back(|w, r| {
+        if matches!(class_name(w).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return !center_in(r, &area); }
+        full = r.left <= area.left && r.top <= area.top && r.right >= area.right && r.bottom >= area.bottom && !see_through(w);
+        !full
+    });
+    full
+}
+
+/// The desktop itself, and overlays of other apps, are as big as the screen too, but they don't hide anything.
+fn see_through(w: HWND) -> bool {
+    unsafe {
+        let shell = owner(GetShellWindow());
+        GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) != 0 || (shell != 0 && owner(w) == shell)
+    }
+}
+
+/// Puts our window back over an app that covers it, because some games keep themselves on top of everything too.
+pub fn above_all(ours: HWND) {
+    let mut under = false;
+    unsafe {
+        let mut above = GetWindow(ours, GW_HWNDPREV);
+        for _ in 0..MOST_WINDOWS {
+            let Ok(w) = above else { break };
+            if w.0.is_null() { break; }
+            if IsWindowVisible(w).as_bool() && !class_name(w).starts_with("Deskling") && busy_window(w) && !see_through(w) { under = true; break; }
+            above = GetWindow(w, GW_HWNDPREV);
+        }
+        if under { let _ = SetWindowPos(ours, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    }
+}
+
+/// A fullscreen game, video or presentation is running, so the buddies should get out of the way if you want them to.
 /// (QUNS_BUSY isn't used: our own screen-sized topmost overlay would count as that.)
 pub fn busy_fullscreen(own: &[isize]) -> bool {
     unsafe {
@@ -59,6 +103,13 @@ pub fn busy_fullscreen(own: &[isize]) -> bool {
         if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return false; }
         // Alt+Tab and Task View fill the screen too, but only while you pick a window.
         if owner(hwnd) != 0 && owner(hwnd) == owner(GetShellWindow()) { return false; }
+        busy_window(hwnd)
+    }
+}
+
+/// Does it fill its monitor?
+fn busy_window(hwnd: HWND) -> bool {
+    unsafe {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() { return false; }
         let mut rc = RECT::default();

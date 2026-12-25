@@ -52,6 +52,8 @@ pub struct Member { pub name: String, pub tint: String, pub size: f64 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub nametags: bool,
+    /// They stay over games and videos that fill the screen.
+    pub over_full: bool,
     pub keep_crew: bool,
     /// Monitors buddies stay away from. New ones are open until the user closes them.
     pub closed_screens: Vec<String>,
@@ -97,7 +99,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { nametags: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
+        Settings { nametags: true, over_full: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
                    ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_place: bar::Place::default(), ai_screens: BTreeMap::new() }
@@ -237,6 +239,7 @@ pub fn load(path: &Path) -> Settings {
         out.phrases = clean_lines(v.iter().filter_map(Value::as_str));
     }
     flag(&saved, "nametags", &mut out.nametags);
+    flag(&saved, "over_full_screen", &mut out.over_full);
     flag(&saved, "keep_crew", &mut out.keep_crew);
     if let Some(v) = saved.get("closed_screens").and_then(Value::as_array) {
         out.closed_screens = v.iter().filter_map(Value::as_str).filter(|s| s.len() <= 300).take(MAX_CLOSED).map(String::from).collect();
@@ -332,7 +335,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let crew: Vec<Value> = s.crew.iter().map(|c| json!({"name": c.name, "color": c.tint, "size": c.size})).collect();
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
-        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
+        "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "over_full_screen": s.over_full, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
         "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "place": [s.ai_place.x, s.ai_place.y],
                "source": s.ai_source, "site": s.ai_site.trim(), "models": s.ai_picks, "allowed": s.ai_allowed, "screens": s.ai_screens},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
@@ -378,6 +381,7 @@ mod tests {
         s.skin = Skin { custom: true, color: 0x112233, color2: 0x445566, pattern: 2, hat: 3, glasses: 1, trail: 2, glow: true, glow_power: 1.5, hat_lift: 2.0, ..Skin::default() };
         s.custom_hat = "cap.png".into();
         s.nametags = false;
+        s.over_full = false;
         s.closed_screens = vec![r"\\?\DISPLAY#ABC1234#5&1&0&UID1".into()];
         s.ai = true;
         s.ai_place = bar::Place { x: 0.25, y: 0.75 };

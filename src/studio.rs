@@ -1704,6 +1704,9 @@ fn screen_map(ui: &mut Ui, s: &mut Settings, monitors: &[Monitor], crew: &[Brain
 fn page_world(ui: &mut Ui, s: &mut Settings, monitors: &[Monitor], crew: &[Brain], warn: &mut Option<Instant>) {
     let l = s.limits();
     if monitors.len() > 1 { screen_map(ui, s, monitors, crew, warn); }
+    ui.begin("Full screen");
+    ui.toggle("Show on top of full-screen apps", "Over games and videos too. Off hides them until you leave full screen", &mut s.over_full);
+    ui.end();
     ui.begin("Physics");
     ui.slider("Buddy size", &mut s.size, 1.0, l.size, whole);
     s.size = s.size.round();
