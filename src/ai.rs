@@ -274,6 +274,15 @@ pub struct Reply { pub text: String, pub trick: Option<Trick>,
     /// Where to click, and whether that was the last step. Only when you asked to be shown something.
     pub point: Option<Point>, pub done: bool }
 
+/// What Claude says because of something you typed in its own window.
+pub fn typed_reply(asked: &str, raw: &str, help: &Help) -> Reply {
+    let (raw, point, _) = signs(raw);
+    let r = read_reply(&raw, "");
+    let trick = asked_for(asked).or(r.trick);
+    let text = if r.text.is_empty() { "♪".into() } else { r.text };
+    Reply { point: help.check(point, if help.spots.is_empty() { "" } else { &text }), done: false, trick, text }
+}
+
 /// Something on your screen: a number from the list they got, or a rough place in the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Point { Spot(usize), At(f32, f32) }
@@ -394,7 +403,7 @@ pub struct Help { pub window: String, /** Such as: button "Save". */ pub spots: 
 pub struct Steps { pub goal: String, pub said: Vec<String> }
 
 impl Help {
-    fn note(&self) -> String {
+    pub fn note(&self) -> String {
         let mut t = String::new();
         if let Some(w) = &self.walk {
             t += &format!("\n\n(You're showing them how to do this, one step at a time: \"{}\".", w.goal);
@@ -463,9 +472,10 @@ fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) ->
 /// The same for Claude Code, which answers for every buddy in one long conversation.
 pub fn rules_for_code() -> String {
     format!("You are the voice of Deskling: tiny pixel-art pets living on the user's Windows desktop. They walk on the taskbar and windows.\n\n\
-        What the user says to them arrives as a message with a <channel source=\"{}\"> tag. For every message, call the answer tool exactly once, with its question number and what the buddy says. Only that text reaches the user, so don't write anything else, and don't do anything else.\n\
+        What the user says to them arrives as a message with a <channel source=\"{}\"> tag. For every message, call the answer tool exactly once, with its question number and what the buddy says. The buddies only hear and do what you pass to that tool, so don't write anything else, and don't do anything else.\n\
+        The user can also type right in this window. Such a message has no tag. It's meant for the buddies just the same, so always call the answer tool for it too: leave out the question number, and pass what they typed as \"asked\". Without that call no buddy says or does anything. If it's about their screen, or about where to click, call the look tool first, also without a question number. Do that again every time they ask where to click, even if you just saw the screen, because each new look tells you how to point at the right place. If it says no, tell them why. Never say you can't do a trick or can't look before you've tried the tool.\n\
         In the tag, \"buddy\" is the name of the one who answers, and \"personality\" is how they are. Without a personality they are warm, playful and a little cheeky. Speak as that buddy.\n\
-        If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} Without it you can't see their screen. {BLIND} {HANDS_OFF}\n\n\
+        If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} A message with a tag but without picture=\"yes\" has no picture. {BLIND} {HANDS_OFF}\n\n\
         {SPEECH}\n{}\n\n\
         If asked what you run on, you are Claude, through their own Claude Code.\n", code::NAME, about_tricks())
 }
@@ -821,6 +831,9 @@ pub struct Ai {
     /// Claude Code is on this PC, and when it was opened from here.
     pub has_code: bool,
     pub opened_code: Option<Instant>,
+    /// It was opened from here and connected just now.
+    pub code_joined: bool,
+    code_line: Option<u64>,
     /// The end of the saved key for each service that has one.
     pub tails: HashMap<String, String>,
     keys_read: bool,
@@ -834,12 +847,15 @@ pub struct Ai {
 }
 
 /// Something the app has to react to.
-pub enum Event { Answer(Answer), Heard(Result<String, String>), Pulled(bool), Awake(bool) }
+pub enum Event { Answer(Answer), Heard(Result<String, String>), Pulled(bool), Awake(bool), Typed(code::Typed) }
+
+/// Claude Code's window takes a few seconds to appear. Pressing the button again would only open a second one.
+const CODE_OPENS_IN: Duration = Duration::from_secs(8);
 
 impl Ai {
     pub fn new() -> Self {
         let (tell, news) = channel();
-        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, last_problem: None, installed: false, waking: false, has_code: false, opened_code: None, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
+        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, last_problem: None, installed: false, waking: false, has_code: false, opened_code: None, code_joined: false, code_line: None, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
     }
 
     pub fn look(&mut self, w: &Wish) {
@@ -859,8 +875,12 @@ impl Ai {
     /// They talk through Claude Code, but it isn't open or hasn't connected yet.
     pub fn code_shut(&self, w: &Wish) -> bool { w.source == code::SOURCE && self.known.account.is_none() }
 
+    /// How long ago it was opened, while its window is still on its way.
+    pub fn opening_code(&self) -> Option<f32> { self.opened_code.map(|t| t.elapsed()).filter(|t| *t < CODE_OPENS_IN).map(|t| t.as_secs_f32()) }
+
     /// Opens Claude Code in its own window. It connects by itself once you've answered its questions there.
     pub fn open_code(&mut self, w: &Wish) -> bool {
+        if self.opening_code().is_some() { return true; }
         let r = code::open(&w.model);
         self.opened_code = r.is_ok().then(Instant::now);
         self.last_problem = r.err();
@@ -1040,13 +1060,22 @@ impl Ai {
     pub fn poll(&mut self, w: &Wish) -> Option<Event> {
         if w.source == code::SOURCE {
             code::prepare();
-            let up = code::connected();
+            let line = code::line();
+            let up = line.is_some();
+            let new = line != self.code_line;
+            self.code_line = line;
+            if new && up { self.code_joined = self.opened_code.take().is_some(); }
             if up == self.known.account.is_none() {
                 self.known.account = up.then(|| Server { name: accounts::name(code::SOURCE).into(), at: Place::Code, models: vec![Model { id: accounts::name(code::SOURCE).into(), sees: Some(true), hears: false }] });
                 self.last_problem = None;
                 self.version += 1;
-                if up { self.opened_code = None; return Some(Event::Awake(true)); }
+                if up { return Some(Event::Awake(true)); }
             }
+        }
+        // Someone else answers now, so an open window of Claude Code can wait.
+        while let Some(t) = code::typed() {
+            if w.source == code::SOURCE { return Some(Event::Typed(t)); }
+            if let code::Typed::Look { back, .. } = t { code::show(back, Err("Their buddies use another AI right now.")); }
         }
         while let Ok(n) = self.news.try_recv() {
             match n {

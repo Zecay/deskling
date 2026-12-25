@@ -657,6 +657,18 @@ impl Ui<'_> {
         self.clicked(x, y, w, h)
     }
 
+    /// In place of a button that was just pressed, while what it does takes a moment.
+    fn busy(&mut self, t: &str, time: f32) {
+        let k = self.k;
+        let (y, h) = (self.row(54.0) + 9.0 * k, 36.0 * k);
+        self.fill(self.x, y, self.w, h, 9.0 * k, mix(CARD, RAISED, 0.5));
+        self.edge(self.x, y, self.w, h, 9.0 * k, EDGE, k);
+        self.text(t, &self.f.center, self.x, y, self.w, h, MUTED);
+        let wide = self.f.measure(t, &self.f.center, 1e5).0;
+        self.spinner(self.x + (self.w - wide) / 2.0 - 19.0 * k, y + h / 2.0, 7.0 * k, time, ACCENT_HI);
+        self.moving = true;
+    }
+
     fn buttons(&mut self, labels: &[&str], primary: bool) -> Option<usize> {
         let k = self.k;
         let cell = (self.w - 8.0 * k * (labels.len() as f32 - 1.0)) / labels.len() as f32;
@@ -1523,13 +1535,15 @@ fn claude_code(ui: &mut Ui, s: &mut Settings, ai: &Ai, out: &mut Out) {
         if ui.buttons(&["Get Claude Code"], true).is_some() { out.open = Some(code::GET); }
         return;
     }
-    if ui.buttons(&[if up { "Open it again" } else { "Open Claude Code" }], !up).is_some() { out.open_code = true; }
-    if up { ui.note("Keep its window open while you chat. After picking another model, close it and open it again.", MUTED); }
+    let opened = ai.opened_code.is_some();
+    if let Some(t) = ai.opening_code() { ui.busy("Opening Claude Code...", t); }
+    else if ui.buttons(&[if up || opened { "Open it again" } else { "Open Claude Code" }], !up && !opened).is_some() { out.open_code = true; }
+    if up { ui.note("Talk to them in the talk bar, or type right in that window. Keep it open while you chat. After picking another model, close it and open it again.", MUTED); }
     else {
         ui.note("No key needed. Claude Code opens in its own window, signed in with your plan. Keep that window open while you chat.", MUTED);
         ui.note("The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. It also warns every time that Deskling isn't on Anthropic's list, because this part of Claude Code is still a preview.", MUTED);
     }
-    ui.note("Claude can only answer your buddies in that window. Its tools for files and commands are switched off.", MUTED);
+    ui.note("Claude can only speak for your buddies in that window, and look at your screen when you ask. Everything else is switched off: files, commands and the connectors of your Claude account.", MUTED);
     ui.note("This runs online: Anthropic gets what you say to your buddies, and it counts toward your plan's limits. Claude Code keeps its own history of the chat on your PC.", WAIT);
 }
 

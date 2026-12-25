@@ -2,8 +2,9 @@
 //!
 //! You open Claude Code yourself, signed in with your own plan. It starts a tiny second copy of Deskling (`--link`), which
 //! passes messages along: what you say goes in as a "channel" message, and the answer comes back through a tool.
-//! In that window Claude has no tools except these two, so it can't touch your files or run anything.
-use std::collections::HashMap;
+//! You can also type right in that window: then Claude uses the same tools without a question number, and we do it all the same.
+//! In that window Claude may use no tools except these two, so it can't touch your files or run anything.
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -31,11 +32,20 @@ const RULES: &str = "buddy.md";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const ANSWER_FOR: Duration = Duration::from_secs(90);
 const TRY_AGAIN: Duration = Duration::from_secs(2);
+const MOST_TYPED: usize = 8;
 const MAX_LINE: u64 = 256 * 1024;
 
 // ---- the app's side -------------------------------------------------------------------------
 
 struct Open { tell: Sender<String>, picture: Option<Arc<Vec<u8>>> }
+
+/// Something Claude does because of what you typed in its own window, so there's no question of ours that it belongs to.
+#[derive(Debug, PartialEq)]
+pub enum Typed { Say { asked: String, text: String }, Look { asked: String, back: Back } }
+
+/// Which call is waiting for the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Back { line: u64, call: u64 }
 
 struct Hub {
     /// Only a program that can read your settings folder knows this, so nobody else can listen in.
@@ -43,6 +53,7 @@ struct Hub {
     line: Option<(u64, Sender<String>)>,
     next: u64,
     asked: HashMap<String, Open>,
+    typed: VecDeque<Typed>,
 }
 
 static HUB: Mutex<Option<Hub>> = Mutex::new(None);
@@ -67,11 +78,25 @@ pub fn prepare() {
         let key = if std::fs::write(&file, &key).is_ok() { key } else { String::new() };
         // Numbers never repeat, also when Deskling restarts while Claude Code stays open.
         let next = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 1_000_000 * 10);
-        *h = Some(Hub { key, line: None, next, asked: HashMap::new() });
+        *h = Some(Hub { key, line: None, next, asked: HashMap::new(), typed: VecDeque::new() });
     });
 }
 
-pub fn connected() -> bool { hub(|h| h.as_ref().is_some_and(|h| h.line.is_some())) }
+/// The number of the window that's connected now. Another window has another number.
+pub fn line() -> Option<u64> { hub(|h| h.as_ref()?.line.as_ref().map(|l| l.0)) }
+
+/// The next thing that came from Claude Code's own window.
+pub fn typed() -> Option<Typed> { hub(|h| h.as_mut()?.typed.pop_front()) }
+
+/// Hands over the picture it asked for, or says why there is none.
+pub fn show(back: Back, picture: Result<(&str, &[u8]), &str>) {
+    let mut reply = match picture {
+        Ok((about, p)) => json!({"ok": true, "msg": about, "picture": base64(p)}),
+        Err(why) => json!({"ok": false, "msg": why}),
+    };
+    reply["reply"] = json!(back.call);
+    hub(|h| if let Some(l) = h.as_ref().and_then(|h| h.line.as_ref()).filter(|l| l.0 == back.line) { let _ = l.1.send(reply.to_string()); });
+}
 
 /// What's said to a buddy, on its way to Claude Code.
 pub struct Said<'a> { pub text: &'a str, pub buddy: &'a str, pub style: &'a str, pub picture: Option<Arc<Vec<u8>>> }
@@ -107,23 +132,41 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
     end
 }
 
-/// What Claude does with one of its two tools.
-fn called(h: &mut Hub, call: &Value) -> Value {
-    let id = call["question"].as_str().map(String::from).unwrap_or_else(|| call["question"].to_string());
-    let late = json!({"ok": false, "msg": "They're no longer waiting for this one. Wait for the next message."});
-    let Some(open) = h.asked.get(&id) else { return late };
-    match call["what"].as_str() {
+/// What Claude does with one of its two tools. None means the answer follows later, through `show`.
+fn called(h: &mut Hub, mine: u64, call: &Value) -> Option<Value> {
+    let id = call["question"].as_str().map(|q| q.trim().to_string()).unwrap_or_else(|| call["question"].to_string());
+    if !id.starts_with(|c: char| c.is_ascii_digit()) { return typed_there(h, mine, call); }
+    let late = json!({"ok": false, "msg": "They're no longer waiting for that question. If they typed this right in this window, call the tool again without a question number."});
+    let Some(open) = h.asked.get(&id) else { return Some(late) };
+    Some(match call["what"].as_str() {
         Some("look") => match &open.picture {
             Some(p) => json!({"ok": true, "msg": "Their screen right now", "picture": base64(p)}),
             None => json!({"ok": false, "msg": "There's no picture with this message."}),
         },
         Some("answer") => {
             let text: String = call["text"].as_str().unwrap_or("").chars().take(4000).collect();
-            if open.tell.send(text).is_err() { return late; }
+            if open.tell.send(text).is_err() { return Some(late); }
             h.asked.remove(&id);
             json!({"ok": true, "msg": "Said."})
         }
         _ => json!({"ok": false, "msg": "unknown tool"}),
+    })
+}
+
+/// It answers something you typed in its own window.
+fn typed_there(h: &mut Hub, mine: u64, call: &Value) -> Option<Value> {
+    if h.typed.len() >= MOST_TYPED { return Some(json!({"ok": false, "msg": "Too much at once. Wait a moment."})); }
+    let short = |v: &Value, most| v.as_str().unwrap_or("").chars().take(most).collect::<String>().trim().to_string();
+    let asked = short(&call["asked"], 1000);
+    match (call["what"].as_str(), call["call"].as_u64()) {
+        (Some("look"), Some(n)) => { h.typed.push_back(Typed::Look { asked, back: Back { line: mine, call: n } }); None }
+        (Some("answer"), _) => {
+            let text = short(&call["text"], 4000);
+            if text.is_empty() { return Some(json!({"ok": false, "msg": "There's nothing to say in it."})); }
+            h.typed.push_back(Typed::Say { asked, text });
+            Some(json!({"ok": true, "msg": "Said."}))
+        }
+        _ => Some(json!({"ok": false, "msg": "unknown tool"})),
     }
 }
 
@@ -151,7 +194,7 @@ pub fn serve(args: &Value, mut reader: BufReader<TcpStream>, mut writer: TcpStre
         let Ok(call) = serde_json::from_slice::<Value>(&line) else { break };
         let still = hub(|h| {
             let Some(h) = h.as_mut().filter(|h| h.line.as_ref().is_some_and(|l| l.0 == mine)) else { return false };
-            let mut reply = called(h, &call);
+            let Some(mut reply) = called(h, mine, &call) else { return true };
             reply["reply"] = call["call"].clone();
             tell.send(reply.to_string()).is_ok()
         });
@@ -159,6 +202,7 @@ pub fn serve(args: &Value, mut reader: BufReader<TcpStream>, mut writer: TcpStre
     }
     hub(|h| if let Some(h) = h.as_mut().filter(|h| h.line.as_ref().is_some_and(|l| l.0 == mine)) {
         h.line = None;
+        h.typed.clear();
         h.asked.clear();        // whoever is waiting hears about it right away
     });
     Ok(())
@@ -183,11 +227,14 @@ fn connection(exe: &str, port: u16) -> Value {
     json!({"mcpServers": {NAME: me}})
 }
 
-/// No tools of its own, only our two, and none of your other settings: a misheard sentence can't do any damage.
+/// No tools of its own, only our two (`dontAsk` refuses all others, such as connectors from your account), and none of your other settings: a misheard sentence can't do any damage.
 fn arguments(model: &str) -> String {
     let model = MODELS.iter().find(|m| **m == model).unwrap_or(&MODELS[0]);
-    format!("--model {model} --effort low --tools \"\" --allowedTools mcp__{NAME}__answer,mcp__{NAME}__look --setting-sources project,local --system-prompt-file {RULES} --dangerously-load-development-channels server:{NAME}")
+    format!("--model {model} --effort low --tools \"\" --permission-mode dontAsk --allowedTools mcp__{NAME}__answer,mcp__{NAME}__look --setting-sources project,local --system-prompt-file {RULES} --dangerously-load-development-channels server:{NAME}")
 }
+
+/// Things from your account and your other projects that have no business in a chat with pets.
+const QUIET: [(&str, &str); 3] = [("ENABLE_CLAUDEAI_MCP_SERVERS", "false"), ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"), ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")];
 
 /// Settings the new window shouldn't inherit. A key there would be billed instead of your plan. And if Claude Code itself
 /// started Deskling, it left notes meant for its own helpers.
@@ -211,6 +258,7 @@ pub fn open(model: &str) -> Result<(), String> {
     std::fs::create_dir_all(&folder).and_then(|()| write(".mcp.json", &config)).and_then(|()| write(RULES, &ai::rules_for_code())).map_err(|_| "Its folder couldn't be made")?;
     let nested = std::env::var_os("CLAUDECODE").is_some();
     for (name, _) in std::env::vars_os() { if name.to_str().is_some_and(|n| leftover(n, nested)) { std::env::remove_var(name); } }
+    for (name, value) in QUIET { std::env::set_var(name, value); }
     let (app, args, folder) = (HSTRING::from(app.as_os_str()), HSTRING::from(arguments(model)), HSTRING::from(folder.as_os_str()));
     let started = unsafe { ShellExecuteW(None, w!("open"), &app, &args, &folder, SW_SHOWNORMAL) }.0 as isize > 32;
     if started { Ok(()) } else { Err("Claude Code didn't open".into()) }
@@ -260,19 +308,20 @@ impl Link {
     fn call(&self, number: u64, what: &str, args: &Value) -> Option<Value> {
         let (tell, done) = channel();
         self.waiting.lock().ok()?.insert(number, tell);
-        let message = json!({"call": number, "what": what, "question": args["question"], "text": args["text"]});
+        let message = json!({"call": number, "what": what, "question": args["question"], "text": args["text"], "asked": args["asked"]});
         self.line.lock().ok()?.as_mut()?.write_all(format!("{message}\n").as_bytes()).ok()?;
         done.recv_timeout(Duration::from_secs(10)).ok()
     }
 }
 
 fn tools() -> Value {
-    let question = json!({"type": "string", "description": "The question number in the message's tag"});
+    let question = json!({"type": "string", "description": "The question number in the message's tag. Leave it out if the message has no tag, because they typed it right in this window."});
+    let asked = json!({"type": "string", "description": "Only without a question number: what they typed, word for word"});
     json!([
         {"name": "answer", "description": "Says this out loud as the buddy, in its speech bubble. Use it exactly once for every message.",
-         "inputSchema": {"type": "object", "properties": {"question": question, "text": {"type": "string", "description": "What the buddy says, starting with a [tag] if there is one"}}, "required": ["question", "text"]}},
-        {"name": "look", "description": "The picture of the user's screen that came with a message that has picture=\"yes\".",
-         "inputSchema": {"type": "object", "properties": {"question": question}, "required": ["question"]}},
+         "inputSchema": {"type": "object", "properties": {"question": question, "text": {"type": "string", "description": "What the buddy says, starting with a [tag] if there is one"}, "asked": asked}, "required": ["text"]}},
+        {"name": "look", "description": "The picture of the user's screen that came with a message that has picture=\"yes\". Without a question number it takes a new one. Only do that when what they just typed in this window asks about their screen.",
+         "inputSchema": {"type": "object", "properties": {"question": question, "asked": asked}}},
     ])
 }
 
@@ -280,7 +329,7 @@ fn greeting(params: &Value) -> Value {
     let wanted = params["protocolVersion"].as_str();
     let version = wanted.filter(|v| PROTOCOLS.contains(v)).unwrap_or(PROTOCOLS[0]);
     json!({"protocolVersion": version, "capabilities": {"experimental": {"claude/channel": {}}, "tools": {}}, "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
-           "instructions": format!("What the user says to their desktop pets arrives as <channel source=\"{NAME}\" question=\"...\" buddy=\"...\">. Reply to every message with the answer tool, once, passing its question number. Only what you pass there reaches the user. If the tag has picture=\"yes\", use the look tool first.")})
+           "instructions": format!("What the user says to their desktop pets arrives as <channel source=\"{NAME}\" question=\"...\" buddy=\"...\">. Reply to every message with the answer tool, once, passing its question number. Only what you pass there reaches the user. If the tag has picture=\"yes\", use the look tool first. They can also type in this window. Such a message has no tag: use the same tools, without a question number.")})
 }
 
 /// Speaks with Claude Code over stdin and stdout, and with Deskling over its local port.
@@ -323,7 +372,7 @@ mod tests {
     /// One test for the whole line, because there's only one hub.
     #[test]
     fn questions_go_out_and_answers_come_back_only_with_the_right_key() {
-        hub(|h| *h = Some(Hub { key: "right".into(), line: None, next: 0, asked: HashMap::new() }));
+        hub(|h| *h = Some(Hub { key: "right".into(), line: None, next: 0, asked: HashMap::new(), typed: VecDeque::new() }));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let dial = |key: &str| {
@@ -336,6 +385,7 @@ mod tests {
             r.read_line(&mut first).unwrap();
             (c, r, first.trim() == "{\"ok\":true}")
         };
+        let connected = || line().is_some();
         let go = AtomicBool::new(false);
         let said = |picture: bool| Said { text: "hi <there>", buddy: "Bean \"the\" <best>", style: "", picture: picture.then(|| Arc::new(vec![1, 2, 3])) };
         for wrong in ["", "wrong"] { assert!(!dial(wrong).2, "{wrong}"); }
@@ -353,7 +403,22 @@ mod tests {
             send(json!({"call": 2, "what": "answer", "question": "99999", "text": "for nobody"}));
             let late = next();
             send(json!({"call": 3, "what": "answer", "question": id, "text": "[wave] Hello!"}));
-            (q, picture, late, next())
+            let done = next();
+            // Typed in its own window: no question number, and the picture comes from the app.
+            send(json!({"call": 4, "what": "look", "asked": "what's on my screen"}));
+            let mine = loop { if let Some(t) = typed() { break t; } std::thread::sleep(Duration::from_millis(5)); };
+            let Typed::Look { asked, back } = mine else { panic!("{mine:?}") };
+            assert_eq!((asked.as_str(), back.call), ("what's on my screen", 4));
+            show(Back { line: back.line + 1, ..back }, Err("for another window"));
+            show(back, Ok(("Their left screen", &[1, 2, 3])));
+            let seen = next();
+            assert_eq!((seen["picture"].as_str(), seen["msg"].as_str(), seen["reply"].as_u64()), (Some("AQID"), Some("Their left screen"), Some(4)));
+            send(json!({"call": 5, "what": "answer", "question": "", "asked": "dance", "text": " [dance] Watch this! "}));
+            assert_eq!(next()["ok"], true);
+            assert_eq!(typed(), Some(Typed::Say { asked: "dance".into(), text: "[dance] Watch this!".into() }));
+            send(json!({"call": 6, "what": "answer", "question": null, "text": " "}));
+            assert_eq!((next()["ok"].as_bool(), typed()), (Some(false), None));
+            (q, picture, late, done)
         });
         assert_eq!(ask(&said(true), &go), Ok("[wave] Hello!".into()));
         let (q, picture, late, done) = answers.join().unwrap();
@@ -377,7 +442,7 @@ mod tests {
     #[test]
     fn claude_gets_two_harmless_tools_and_nothing_else() {
         let a = arguments("haiku");
-        assert!(a.contains("--model haiku") && a.contains("--tools \"\"") && a.ends_with("server:deskling-chat"));
+        assert!(a.contains("--model haiku") && a.contains("--tools \"\"") && a.contains("--permission-mode dontAsk") && a.ends_with("server:deskling-chat"));
         assert!(!a.contains("skip-permissions") && !a.contains("bypass"));
         assert!(arguments("; calc.exe").contains("--model haiku"), "a damaged settings file can't add anything");
         let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();

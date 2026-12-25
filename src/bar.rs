@@ -78,7 +78,7 @@ pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub fail
 
 /// Something they need from you first, with buttons to answer it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Card { pub text: String, pub buttons: Vec<String>, pub progress: Option<f32> }
+pub struct Card { pub text: String, pub buttons: Vec<String>, pub progress: Option<f32>, /** Something is opening. */ pub busy: bool }
 
 /// A monitor in the list behind the arrow, and whether they may look at it.
 #[derive(Clone, Debug, PartialEq)]
@@ -730,7 +730,7 @@ impl Bar {
         let wanted = self.wanted();
         let appearing = self.born.elapsed().as_secs_f32() < APPEAR + 0.1;
         let resting = self.room == wanted && self.heat == heat && self.lit == goals && !appearing;
-        let busy = (listening || thinking) && since >= FRAME;
+        let busy = (listening || thinking || self.card.as_ref().is_some_and(|c| c.busy)) && since >= FRAME;
         // A move only shifts the windows. Everything else needs a new picture.
         let from = self.at;
         if let Some((_, start)) = self.press.filter(|p| far(p.1, cursor)) { self.pick_up(start); }
@@ -950,6 +950,7 @@ impl Bar {
                     }
                     p.text(name, &p.f.note, c.0, y, c.2, c.3 - k, INK);
                 }
+                if let Some(c) = self.chips.last().filter(|_| card.busy) { p.spinner(c.0 + c.2 + 24.0 * k, top + c.1 + c.3 / 2.0, 8.0 * k, t, ACCENT_HI); }
             }
             Below::Wave if self.look.mic == Mic::Writing => {
                 let slow = self.mic_since.elapsed().as_secs() >= 4;

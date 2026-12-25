@@ -98,9 +98,9 @@ In **Studio > AI chat**, set **AI runs on** to **My own account** and pick Claud
 
 ### Use your Claude plan
 
-If you have a Claude plan with [Claude Code](https://code.claude.com/docs/en/setup), you don't need a key. Pick **Claude**, set **Connect with** to **My Claude plan**, then press **Open Claude Code**. It opens in its own window. The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. Keep that window open while you chat.
+If you have a Claude plan with [Claude Code](https://code.claude.com/docs/en/setup), you don't need a key. Pick **Claude**, set **Connect with** to **My Claude plan**, then press **Open Claude Code**. It opens in its own window. The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. Keep that window open while you chat. You can talk to your buddies in the talk bar, which opens once it's connected, or type right in that window. There too they do tricks, look at your screen and show you where to click. Step-by-step walkthroughs only work in the talk bar.
 
-Deskling connects through [channels](https://code.claude.com/docs/en/channels), a Claude Code feature that's still a preview. That's why Claude Code warns that Deskling isn't on its approved list each time. In that window, Claude's tools for files and commands are switched off, so it can only answer your buddies. Chatting counts toward your plan's limits.
+Deskling connects through [channels](https://code.claude.com/docs/en/channels), a Claude Code feature that's still a preview. That's why Claude Code warns that Deskling isn't on its approved list each time. In that window, Claude can only speak for your buddies and look at your screen when you ask. Its tools for files and commands and the connectors of your Claude account are switched off. Chatting counts toward your plan's limits.
 
 ## Hotkeys
 

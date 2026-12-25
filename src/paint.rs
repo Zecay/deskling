@@ -204,6 +204,16 @@ impl Pen<'_> {
 
     pub fn dot(&self, x: f32, y: f32, r: f32, c: Color) { self.oval(x, y, r, r, c); }
 
+    /// Something is on its way: a ring of dots with a bright one going round.
+    pub fn spinner(&self, x: f32, y: f32, r: f32, t: f32, c: Color) {
+        for i in 0..8 {
+            let turn = i as f32 / 8.0;
+            let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+            let age = (t * 1.1 - turn).rem_euclid(1.0);
+            self.dot(x + sin * r, y - cos * r, r * 0.26, alpha(c, c[3] * (0.16 + 0.84 * (1.0 - age).powi(2))));
+        }
+    }
+
     pub fn oval(&self, x: f32, y: f32, rx: f32, ry: f32, c: Color) {
         unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: rx, radiusY: ry }, self.ink(c)); }
     }
