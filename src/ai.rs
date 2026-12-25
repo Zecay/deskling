@@ -671,11 +671,11 @@ fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) ->
 /// The same for Claude Code, which answers for every buddy in one long conversation.
 pub fn rules_for_code() -> String {
     format!("You are the voice of Deskling: tiny pixel-art pets living on the user's Windows desktop. They walk on the taskbar and windows.\n\n\
-        What the user says to them arrives as a message with a <channel source=\"{}\"> tag. For every message, call the answer tool exactly once, with its question number and what the buddy says. The buddies only hear and do what you pass to that tool, so don't write anything else, and don't do anything else.\n\
+        What the user says to them arrives as a message with a <channel source=\"{}\"> tag. Those are the user's own words: they type or say them in Deskling's talk bar, which is why they come through a channel. You are the voice of every buddy, whatever its name, so answer all of them, also when the same words come again for another buddy. For every message, call the answer tool exactly once, with its question number and what the buddy says. The buddies only hear and do what you pass to that tool, so don't write anything else, and don't do anything else.\n\
         The user can also type right in this window. Such a message has no tag. It's meant for the buddies just the same, so always call the answer tool for it too: leave out the question number, and pass what they typed as \"asked\". Without that call no buddy says or does anything. If it's about their screen, call the look tool first, also without a question number. If it says no, tell them why.\n\
         You can highlight things: a glowing frame appears around anything you choose on their screen. When they want something highlighted or pointed out, ask where to click, or want to be walked through something, call the look tool with highlight set to true. It tells you which tag puts the frame in the right place, so start your answer with that tag. Look again every time, even if you just saw the screen. If they don't say what to highlight, pick something nice yourself. For a walkthrough, highlight only the next thing, say that step in one sentence, and ask them to type \"next\" when they did it.\n\
         If they have several screens, a look shows the one they're using. With screen set to \"both\" or \"left\" it shows the others too. Never say you can't do a trick, can't look, can't see the other screen or can't highlight before you've tried the tool.\n\
-        In the tag, \"buddy\" is the name of the one who answers, and \"personality\" is how they are. Without a personality they are warm, playful and a little cheeky. Speak as that buddy.\n\
+        In the tag, \"buddy\" is the name of the one who answers (or several names, and then the message says how), and \"personality\" is how they are. Without a personality they are warm, playful and a little cheeky. Speak as that buddy.\n\
         If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} If the tag has no picture, but what they say is about their screen, the look tool works all the same. Never use it for anything else. {HANDS} That's also how it works for something typed right in this window: pass [do] to the answer tool, and Deskling does the rest. While you do a task, every step arrives as a message of its own, with a picture and all the tags you can use then. Look at it, and pass the tags and a few words to the answer tool.\n\n\
         {SPEECH}\n{}\n\n\
         If asked what you run on, you are Claude, through their own Claude Code.\n", code::NAME, about_tricks())
@@ -879,6 +879,51 @@ fn group_note(crowd: usize, said: &[(String, String)]) -> String {
     note + if said.is_empty() { " You answer first, for yourself.)" } else { " Now it's your turn. Add something short and different, and don't repeat them.)" }
 }
 
+/// Claude Code is one conversation, and once it has answered as Blue it may not want to answer as Orange too. So it gets
+/// one message for all of them.
+fn choir_note(crowd: usize, names: &[&str]) -> String {
+    format!("\n\n(They said this to all {crowd} buddies on the desktop. Answer for {} of them: {}. Put all of it in one call of the answer tool, one short line for each, starting with their name, like \"{}: ...\". Give each their own words.)", names.len(), names.join(", "), names[0])
+}
+
+/// Who says what, when several buddies answer at once: "Blue: hi!" and "Orange: hello!", on lines of their own or not.
+fn split_choir(raw: &str, names: &[&str]) -> Vec<(usize, String)> {
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    for line in raw.lines() {
+        // Every "Name:" in this line: where it starts, where what they say starts, and who it is.
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        for (at, _) in line.char_indices() {
+            if line[..at].chars().next_back().is_some_and(char::is_alphanumeric) { continue; }
+            let who = names.iter().enumerate().filter_map(|(i, name)| {
+                let tail = line.get(at..at + name.len()).filter(|h| h.eq_ignore_ascii_case(name)).map(|_| &line[at + name.len()..])?;
+                let said = tail.trim_start_matches('*').strip_prefix(':')?;
+                Some((at, line.len() - said.trim_start_matches('*').len(), i))
+            }).max_by_key(|f| names[f.2].len());
+            // "Light Blue:" isn't Blue.
+            if let Some(f) = who.filter(|f| found.last().map_or(true, |l| l.1 < f.1)) { found.push(f); }
+        }
+        let before = line[..found.first().map_or(line.len(), |f| f.0)].trim().trim_matches(['*', '-', ' ']);
+        let tag = before.starts_with('[') && before.ends_with(']') && !found.is_empty();
+        if let (false, false, Some(last)) = (tag, before.is_empty(), parts.last_mut()) { last.1 += &format!(" {before}"); }
+        for (n, &(_, start, who)) in found.iter().enumerate() {
+            let said = line[start..found.get(n + 1).map_or(line.len(), |f| f.0)].trim_end_matches(['*', '-', ' ']).trim();
+            let said = if n == 0 && tag { format!("{before} {said}") } else { said.to_string() };
+            match parts.iter_mut().find(|p| p.0 == who) { Some(p) => p.1 += &format!(" {said}"), None => parts.push((who, said)) }
+        }
+    }
+    parts
+}
+
+/// A tag alone still needs a few words.
+fn with_words(mut reply: Reply) -> Result<Reply, Trouble> {
+    if !reply.text.is_empty() { return Ok(reply); }
+    if reply.point.is_some() || reply.done { reply.text = if reply.done { "All done!" } else { "Right here!" }.into(); }
+    else if reply.need.is_some() { reply.text = if reply.need == Some(Need::Look) { "Let me have a look." } else { "On it!" }.into(); }
+    else if reply.doing != Doing::default() { reply.text = if reply.doing.stuck { "I can't get any further." } else { "…" }.into(); }
+    else if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
+    if reply.text.is_empty() { reply.text = "♪".into(); }
+    Ok(reply)
+}
+
 /// Everything a model's answer asks for: what to say, a trick, something to point at, or something to do.
 fn understood(raw: &str, name: &str, q: &Question, itself: bool) -> Reply {
     if let Some(h) = &q.help {
@@ -918,6 +963,26 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             return Err(Trouble::Refused(if q.picture.is_some() { "this model can't look at pictures".into() } else { format!("{name} has no models yet. Download a small one in it first") }));
         }
         let key = if let Place::Away(s) = &line[0].0.at { accounts::load(&q.wish.source, &s.host) } else { None };
+        if q.wish.source == code::SOURCE && q.who.len() > 1 && q.help.is_none() {
+            let names: Vec<&str> = q.who.iter().map(|w| w.called.as_str()).collect();
+            let ask = Ask { system: String::new(), history: &[], text: q.text.clone() + &choir_note(q.crowd, &names), picture: q.picture.as_ref(), buddy: &names.join(", "), style: &q.style };
+            let raw = ask_model(&line[0].0.at, None, &line[0].1, &ask, stop)?;
+            let mut parts = split_choir(&raw, &names);
+            if parts.is_empty() { parts.push((0, raw)); }
+            let mut replies = Vec::new();
+            for (i, part) in parts {
+                let mut reply = understood(&part, &q.who[i].name, q, true);
+                if !replies.is_empty() { (reply.need, reply.point) = (None, None); }      // one card or frame is enough
+                if let Ok(reply) = with_words(reply) { replies.push((i, reply)); }
+            }
+            if replies.is_empty() { return with_words(Reply::default()).map(|_| ()); }
+            let last = replies.len() - 1;
+            for (n, (i, reply)) in replies.into_iter().enumerate() {
+                if n > 0 { nap(Duration::from_millis(900), stop)?; }      // one after the other, like a real conversation
+                each(&q.who[i], reply, n == last);
+            }
+            return Ok(());
+        }
         let mut again = false;
         for (i, who) in q.who.iter().enumerate().skip(said.len()) {
             let mut text = q.text.clone();
@@ -958,13 +1023,7 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             let itself = q.help.is_none() && q.wish.source == code::SOURCE;
             let mut reply = understood(&raw, &who.name, q, itself);
             if q.order.is_some() { reply.trick = q.order; }
-            if reply.text.is_empty() {
-                if reply.point.is_some() || reply.done { reply.text = if reply.done { "All done!" } else { "Right here!" }.into(); }
-                else if reply.need.is_some() { reply.text = if reply.need == Some(Need::Look) { "Let me have a look." } else { "On it!" }.into(); }
-                else if reply.doing != Doing::default() { reply.text = if reply.doing.stuck { "I can't get any further." } else { "…" }.into(); }
-                else if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
-                if reply.text.is_empty() { reply.text = "♪".into(); }
-            }
+            let reply = with_words(reply)?;
             said.push((who.called.clone(), reply.text.clone()));
             each(who, reply, i + 1 == q.who.len());
         }
@@ -1745,6 +1804,19 @@ mod tests {
         assert_eq!(answers(&question("hey"), known(&at, vec![model("m")])).1[0].1.text, "Hi!");
         let (at, _rx) = pretend(vec![circles(), circles()]);
         assert!(matches!(answers(&question("hey"), known(&at, vec![model("m")])).0, Err(Trouble::Refused(why)) if why.contains("stuck")));
+    }
+
+    #[test]
+    fn several_buddies_can_answer_at_once() {
+        let names = ["Blue", "Light Blue", "Pink 2"];
+        let split = |raw: &str| split_choir(raw, &names).into_iter().map(|(i, t)| format!("{i}{t}")).collect::<Vec<_>>();
+        assert_eq!(split("Blue: Hi!\nLight Blue: Hello there.\nPink 2: Hey: you!"), ["0Hi!", "1Hello there.", "2Hey: you!"]);
+        assert_eq!(split("**Blue:** [wave] Hi! **Pink 2:** Yo."), ["0[wave] Hi!", "2Yo."]);
+        assert_eq!(split("[wave] Blue: Hi!\n[dance] pink 2: Yo.\nAnd more."), ["0[wave] Hi!", "2[dance] Yo. And more."]);
+        assert_eq!(split("- Light Blue: one. Blue: two."), ["1one.", "0two."]);
+        assert!(split("Hi from all of us! Bluebell: no.").is_empty());
+        let note = choir_note(10, &names);
+        assert!(note.contains("all 10 buddies") && note.contains("Answer for 3 of them: Blue, Light Blue, Pink 2.") && note.contains("\"Blue: ...\""), "{note}");
     }
 
     #[test]

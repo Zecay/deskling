@@ -31,7 +31,10 @@ pub const GET: &str = "https://code.claude.com/docs/en/setup";
 pub const MODELS: [&str; 3] = ["haiku", "sonnet", "opus"];
 const RULES: &str = "buddy.md";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const ANSWER_FOR: Duration = Duration::from_secs(90);
+/// Not a sign of life for this long, and it gets a reminder.
+const REMIND_AFTER: Duration = Duration::from_secs(15);
+const ANSWER_FOR: Duration = Duration::from_secs(40);
+const REMEMBERED: usize = 20;
 const TRY_AGAIN: Duration = Duration::from_secs(2);
 /// How long the small copy waits for Deskling to do what Claude asked.
 const ANSWER_IN: Duration = Duration::from_secs(10);
@@ -41,7 +44,7 @@ const MAX_LINE: u64 = 256 * 1024;
 // ---- the app's side -------------------------------------------------------------------------
 
 /// A question, and the window it went to.
-struct Open { tell: Sender<String>, text: String, pictures: Vec<Shot>, line: u64 }
+struct Open { tell: Sender<String>, text: String, pictures: Vec<Shot>, line: u64, stirred: Instant }
 
 /// A picture, and what the screen on it is called.
 pub type Shot = (String, Arc<Vec<u8>>);
@@ -63,6 +66,8 @@ struct Hub {
     lines: Vec<(u64, Sender<String>)>,
     next: u64,
     asked: HashMap<String, Open>,
+    /// The last ones that got their answer.
+    over: VecDeque<String>,
     typed: VecDeque<Typed>,
 }
 
@@ -91,7 +96,7 @@ pub fn prepare() {
         let key = if std::fs::write(&file, &key).is_ok() { key } else { String::new() };
         // Numbers never repeat, also when Deskling restarts while Claude Code stays open.
         let next = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 1_000_000 * 10);
-        *h = Some(Hub { key, lines: Vec::new(), next, asked: HashMap::new(), typed: VecDeque::new() });
+        *h = Some(Hub { key, lines: Vec::new(), next, asked: HashMap::new(), over: VecDeque::new(), typed: VecDeque::new() });
     });
 }
 
@@ -145,21 +150,35 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
         let remind = if s.pictures.is_empty() { "" } else { "\n\n(First call look with this question number, then pass your answer to the answer tool, tags and all, also when it's [done]. What you only write in this window isn't heard.)" };
         let (line, window) = h.lines.last()?;
         window.send(json!({"ask": {"content": format!("{}{remind}", s.text), "meta": meta}}).to_string()).ok()?;
-        h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line });
+        h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line, stirred: Instant::now() });
         Some(id)
     }).ok_or(Trouble::Unreachable)?;
-    let began = Instant::now();
+    let mut reminded = false;
     let end = loop {
         match done.recv_timeout(Duration::from_millis(100)) {
             Ok(text) => break Ok(text),
             Err(RecvTimeoutError::Disconnected) => break Err(Trouble::Unreachable),
             Err(_) if stop.load(Ordering::Relaxed) => break Err(Trouble::Cancelled),
-            Err(_) if began.elapsed() > ANSWER_FOR => break Err(Trouble::TooSlow),
-            Err(_) => {}
+            Err(_) => {
+                let quiet = hub(|h| h.as_ref()?.asked.get(&id).map(|o| o.stirred.elapsed())).unwrap_or_default();
+                if quiet > ANSWER_FOR { break Err(Trouble::TooSlow); }
+                // It's done, but only wrote something in its own window, or thought this wasn't meant for it.
+                if quiet > REMIND_AFTER && !std::mem::replace(&mut reminded, true) { remind(&id, s.buddy); }
+            }
         }
     };
     hub(|h| h.as_mut().and_then(|h| h.asked.remove(&id)));
     end
+}
+
+/// Sends the question's number once more, in case it was passed over.
+fn remind(id: &str, buddy: &str) {
+    let text = format!("(A reminder from Deskling: question {id} still has no answer, and the user is waiting. It's their own message, and you speak for every buddy. Pass what {} says to the answer tool now, with question {id}. If you just did, there's nothing left to do.)", plain(buddy));
+    hub(|h| {
+        let h = h.as_ref()?;
+        let line = h.asked.get(id)?.line;
+        h.lines.iter().find(|l| l.0 == line)?.1.send(json!({"ask": {"content": text, "meta": {"question": id, "buddy": plain(buddy)}}}).to_string()).ok()
+    });
 }
 
 /// What Claude does with one of its two tools. None means the answer follows later, through `show`.
@@ -167,7 +186,10 @@ fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
     let id = call["question"].as_str().map(|q| q.trim().to_string()).unwrap_or_else(|| call["question"].to_string());
     if !id.starts_with(|c: char| c.is_ascii_digit()) { return if away { Some(json!({"ok": false, "msg": NOBODY})) } else { typed_there(h, mine, call) }; }
     let late = json!({"ok": false, "msg": "They're no longer waiting for that question. If they typed this right in this window, call the tool again without a question number."});
-    let Some(open) = h.asked.get(&id) else { return Some(late) };
+    // Said twice, after a reminder perhaps. Being told it's late, it would only say it once more.
+    if call["what"] == "answer" && h.over.contains(&id) { return Some(json!({"ok": true, "msg": "That one already has its answer. There's nothing left to do."})); }
+    let Some(open) = h.asked.get_mut(&id) else { return Some(late) };
+    open.stirred = Instant::now();
     Some(match call["what"].as_str() {
         // Several pictures are all the screens it may see, so naming one doesn't need another look.
         Some("look") if open.pictures.len() > 1 || !open.pictures.is_empty() && call["screen"].as_str().map_or(true, |s| s.trim().is_empty()) => with_pictures("Their screen right now", &open.pictures),
@@ -177,6 +199,8 @@ fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
             let text: String = call["text"].as_str().unwrap_or("").chars().take(4000).collect();
             if open.tell.send(text).is_err() { return Some(late); }
             h.asked.remove(&id);
+            h.over.push_back(id);
+            if h.over.len() > REMEMBERED { h.over.pop_front(); }
             json!({"ok": true, "msg": "Said."})
         }
         _ => json!({"ok": false, "msg": "unknown tool"}),
@@ -413,7 +437,7 @@ mod tests {
     /// One test for the whole line, because there's only one hub.
     #[test]
     fn questions_go_out_and_answers_come_back_only_with_the_right_key() {
-        hub(|h| *h = Some(Hub { key: "right".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() }));
+        hub(|h| *h = Some(Hub { key: "right".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), over: VecDeque::new(), typed: VecDeque::new() }));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let dial = |key: &str| {
@@ -445,6 +469,8 @@ mod tests {
             let late = next();
             send(json!({"call": 3, "what": "answer", "question": id, "text": "[wave] Hello!"}));
             let done = next();
+            send(json!({"call": 3, "what": "answer", "question": id, "text": "Hello again!"}));
+            assert!(next()["msg"].as_str().unwrap().contains("already"), "it isn't told to say it once more");
             // Typed in its own window: no question number, and the picture comes from the app.
             send(json!({"call": 4, "what": "look", "asked": "what's on my screen", "screen": "both", "highlight": true}));
             let mine = loop { if let Some(t) = typed() { break t; } std::thread::sleep(Duration::from_millis(5)); };
@@ -500,7 +526,7 @@ mod tests {
 
     #[test]
     fn nothing_typed_there_is_kept_while_the_buddies_are_hidden() {
-        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() };
+        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), over: VecDeque::new(), typed: VecDeque::new() };
         for call in [json!({"call": 1, "what": "look", "asked": "look at my screen"}), json!({"call": 2, "what": "answer", "asked": "dance", "text": "[dance] Yes!"})] {
             let r = called(&mut h, 1, &call, true).expect("an answer right away");
             assert_eq!((r["ok"].as_bool(), r["msg"].as_str()), (Some(false), Some(NOBODY)));
@@ -512,8 +538,8 @@ mod tests {
     #[test]
     fn it_may_look_for_itself_when_a_question_turns_out_to_be_about_the_screen() {
         let (tell, _done) = channel();
-        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() };
-        h.asked.insert("7".into(), Open { tell, text: "and the other one?".into(), pictures: vec![("left screen".into(), Arc::new(vec![1]))], line: 1 });
+        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), over: VecDeque::new(), typed: VecDeque::new() };
+        h.asked.insert("7".into(), Open { tell, text: "and the other one?".into(), pictures: vec![("left screen".into(), Arc::new(vec![1]))], line: 1, stirred: Instant::now() });
         assert_eq!(called(&mut h, 1, &json!({"call": 1, "what": "look", "question": "7"}), false).unwrap()["picture"], "AQ==");
         assert!(called(&mut h, 1, &json!({"call": 2, "what": "look", "question": "7", "screen": "right"}), false).is_none());
         assert_eq!(h.typed.pop_front(), Some(Typed::Look { asked: "and the other one?".into(), screen: "right".into(), show: false, back: Back { line: 1, call: 2 } }));
