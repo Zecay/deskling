@@ -56,16 +56,32 @@ pub fn pointer_hidden() -> bool {
     unsafe { GetCursorInfo(&mut c).is_ok() && c.flags.0 == 0 }
 }
 
-/// Whether something fills this whole monitor, the taskbar's place too. That's whatever comes first from the front: such a window, or the taskbar.
-pub fn filled(area: (i32, i32, i32, i32)) -> bool {
+/// The window that fills this whole monitor, the taskbar's place too, unless the taskbar is in front of it.
+pub fn filled(area: (i32, i32, i32, i32)) -> Option<isize> {
     let area = RECT { left: area.0, top: area.1, right: area.2, bottom: area.3 };
-    let mut full = false;
+    let mut full = None;
     front_to_back(|w, r| {
         if matches!(class_name(w).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return !center_in(r, &area); }
-        full = r.left <= area.left && r.top <= area.top && r.right >= area.right && r.bottom >= area.bottom && !see_through(w);
-        !full
+        if r.left > area.left || r.top > area.top || r.right < area.right || r.bottom < area.bottom || see_through(w) { return true; }
+        // While the taskbar hides itself, a maximized window is just as big. But that's still an ordinary window.
+        full = unsafe { !IsZoomed(w).as_bool() }.then_some(w.0 as isize);
+        false
     });
     full
+}
+
+/// Is `window` somewhere behind `front`?
+pub fn is_behind(window: isize, front: isize) -> bool {
+    unsafe {
+        let mut above = GetWindow(HWND(window as *mut c_void), GW_HWNDPREV);
+        for _ in 0..MOST_WINDOWS {
+            let Ok(w) = above else { break };
+            if w.0.is_null() { break; }
+            if w.0 as isize == front { return true; }
+            above = GetWindow(w, GW_HWNDPREV);
+        }
+    }
+    false
 }
 
 /// The desktop itself, and overlays of other apps, are as big as the screen too, but they don't hide anything.
@@ -200,7 +216,7 @@ pub fn covered_at(hwnd: HWND, x: i32, y: i32) -> bool {
         for _ in 0..MOST_WINDOWS {
             let Ok(w) = above else { break };
             if w.0.is_null() { break; }
-            let clear = (GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) != 0;
+            let clear = see_through(w) && (GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 || busy_window(w));
             if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && !clear && !cloaked(w) && !class_name(w).starts_with("Deskling") {
                 let r = frame_rect(w);
                 if x >= r.left && x < r.right && y >= r.top && y < r.bottom { return true; }

@@ -205,8 +205,8 @@ struct App {
     monitors: Vec<Monitor>,
     rooms: Vec<Room>,            // where buddies may go
     platforms: Vec<Platform>,
-    /// The monitors with a game or video over everything, the taskbar too.
-    full: Vec<(i32, i32, i32, i32)>,
+    /// The monitors with a game or video over everything, the taskbar too, and that window.
+    full: Vec<((i32, i32, i32, i32), isize)>,
     /// That game takes every click.
     gaming: bool,
     next_id: u32,
@@ -424,9 +424,9 @@ impl App {
         // Asked again every time, because a taskbar can move or hide.
         let mut now = screens::quick();
         for m in &mut now { if let Some(known) = self.monitors.iter().find(|k| k.area == m.area) { m.id.clone_from(&known.id); } }
-        // Nobody sees the taskbar or other windows there, so the floor is all the way down.
-        self.full = now.iter().map(|m| m.area).filter(|a| win::filled(*a)).collect();
-        for m in &mut now { if self.full.contains(&m.area) { m.work = m.area; } }
+        // Nobody sees the taskbar or the windows behind it, so the floor is all the way down.
+        self.full = now.iter().filter_map(|m| Some((m.area, win::filled(m.area)?))).collect();
+        for m in &mut now { if self.full.iter().any(|f| f.0 == m.area) { m.work = m.area; } }
         self.gaming = !self.full.is_empty() && win::game_runs();
         if !self.full.is_empty() { win::above_all(screen.overlay); }
         let floors: Vec<(f64, f64, f64)> = screens::floors(&screens::open(&now, &self.settings.closed_screens)).into_iter().map(|f| ((f.0 as f64).max(l), (f.1 as f64).min(r), f.2 as f64)).collect();
@@ -436,7 +436,7 @@ impl App {
         for e in win::window_edges(&own, (t + 70.0 * self.ui) as i32, b as i32) {
             if !e.taskbar && !self.settings.tune.windows { continue; }
             let mid = (e.left + e.right) / 2;
-            if self.full.iter().any(|a| a.0 <= mid && mid < a.2 && a.1 <= e.top && e.top < a.3) { continue; }
+            if self.full.iter().any(|(a, by)| a.0 <= mid && mid < a.2 && a.1 <= e.top && e.top < a.3 && (e.taskbar || win::is_behind(e.hwnd, *by))) { continue; }
             // Only the part in an area they may use, and with room above it to stand.
             let y = e.top as f64;
             let part = |r: &Room| ((e.left as f64).max(r.0), (e.right as f64).min(r.2));
