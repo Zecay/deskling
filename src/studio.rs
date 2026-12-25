@@ -730,6 +730,15 @@ pub struct Studio {
     ai_seen: u32,
 }
 
+/// Kept for the next time Studio opens: starting the drawing from scratch each time leaves something behind in some graphics drivers.
+fn factory() -> Result<ID2D1Factory> {
+    thread_local! { static KEPT: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) }; }
+    if let Some(f) = KEPT.with(|k| k.borrow().clone()) { return Ok(f); }
+    let f: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    KEPT.with(|k| *k.borrow_mut() = Some(f.clone()));
+    Ok(f)
+}
+
 impl Studio {
     pub fn new(ui: f64, page: usize) -> Result<Self> {
         let k = ui as f32;
@@ -750,7 +759,7 @@ impl Studio {
             set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
             set(DWMWA_BORDER_COLOR, 0x0036_2E2E);
             let _ = SetWindowPos(hwnd, HWND::default(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory = factory()?;
             let fonts = Fonts::new(k)?;
             INPUT.with(|i| *i.borrow_mut() = Input { x: -1.0, y: -1.0, dirty: true, ..Input::default() });
             let _ = ShowWindow(hwnd, SW_SHOW);

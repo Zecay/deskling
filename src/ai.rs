@@ -133,10 +133,16 @@ fn sorted(source: &str, list: &Value) -> Vec<Model> {
     }).collect()
 }
 
+/// The saved key for this service. Only an address of your own can do without one.
+fn key_for(source: &str, host: &str) -> Result<Option<accounts::Key>, Trouble> {
+    let key = accounts::load(source, host);
+    if key.is_none() && source != accounts::OTHER { Err(Trouble::NoKey) } else { Ok(key) }
+}
+
 /// Asks an online service which models your account can use. This is also how a new key is checked.
 fn look_online(source: &str, address: &str) -> Result<Server, Trouble> {
     let site = accounts::site(source, address).ok_or_else(|| Trouble::Refused("that isn't a full https:// address".into()))?;
-    let key = accounts::load(source, &site.host);
+    let key = key_for(source, &site.host)?;
     let path = if site.dialect == Dialect::Claude { "/models?limit=100" } else { "/models" };
     let at = Place::Away(site);
     let r = at.send(path, Body::None, key.as_ref(), Duration::from_secs(20), &AtomicBool::new(false))?;
@@ -655,6 +661,7 @@ fn explain(t: &Trouble, source: &str) -> String {
         Trouble::Unreachable => "I can't find a model app. Open Ollama or LM Studio, then ask me again.".into(),
         Trouble::TooSlow if online => format!("{who} took too long to answer. Try again."),
         Trouble::TooSlow => "That took too long. A smaller model would be quicker.".into(),
+        Trouble::NoKey => format!("I need a key for {who} first. Add it in Studio, on the AI chat page."),
         Trouble::BadKey => format!("{who} didn't accept your key. Check it in Studio, on the AI chat page."),
         Trouble::Limit => format!("{who} says your account is out of credit. Check your account there."),
         Trouble::Busy(Some(s)) => format!("{who} wants a break: your account may only ask so much at once. Try again in about {}.", span(*s)),
@@ -1481,6 +1488,8 @@ mod tests {
     fn errors_are_understood() {
         let t = |status, body: &str| trouble(&Response { status, body: body.into(), wait: None });
         assert_eq!(t(401, ""), Trouble::BadKey);
+        assert_eq!(look_online("groq", "").err(), Some(Trouble::NoKey), "nobody is contacted without a key");
+        assert!(key_for(accounts::OTHER, "example.invalid").is_ok_and(|k| k.is_none()), "your own address may not need one");
         assert_eq!(t(400, r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#), Trouble::BadKey);
         assert_eq!(t(429, r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","code":"insufficient_quota"}}"#), Trouble::Limit);
         assert_eq!(t(429, r#"{"error":{"message":"slow down","details":[{"retryDelay": "23s"}]}}"#), Trouble::Busy(Some(23)));

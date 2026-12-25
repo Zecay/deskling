@@ -23,6 +23,8 @@ pub enum Trouble {
     Unreachable,
     Cancelled,
     TooSlow,
+    /// No key was saved, or it was removed.
+    NoKey,
     /// The key is wrong, or isn't allowed to do this.
     BadKey,
     /// The account is out of credit.
