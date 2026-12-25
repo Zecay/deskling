@@ -86,8 +86,18 @@ struct Blast { bits: Vec<Bit>, end: f64, floor: f32 }
 struct View {
     /// Degrees he's turned over, on his way to 0 or 180.
     roll: f64,
+    /// The bubble hangs below him instead of floating above.
+    under: bool,
     sq: f64, sq_v: f64, prev_mode: Mode, blast: Option<Blast>, bubble: Option<Bubble>, bubble_id: u64, next_zzz: f64,
     last: (f64, f64), cur: (f64, f64), name: String, tag: Option<Tag>,
+}
+
+impl View {
+    /// Where he's drawn this frame: between his last two places, but right at the pointer while you hold him.
+    fn at(&self, b: &Brain, alpha: f64) -> (f64, f64) {
+        let jump = (self.cur.0 - self.last.0).abs() + (self.cur.1 - self.last.1).abs();
+        if b.mode == Mode::Held || jump > 200.0 * b.unit { (b.x, b.y) } else { (lerp(self.last.0, self.cur.0, alpha), lerp(self.last.1, self.cur.1, alpha)) }
+    }
 }
 
 /// A name, measured once and reused until it changes.
@@ -174,9 +184,11 @@ impl Scene {
 
     /// The area around this point that speech bubbles and name tags have to fit in.
     fn around(&self, x: f32, y: f32) -> (f32, f32, f32, f32) {
-        let gap = |t: &Tile| (t.0 as f32 - x).max(x - t.2 as f32).max(0.0) + (t.1 as f32 - y).max(y - t.3 as f32).max(0.0);
-        self.rooms.iter().min_by(|a, b| gap(a).total_cmp(&gap(b))).map_or((0.0, 0.0, self.vw, self.vh), |t| (t.0 as f32, t.1 as f32, t.2 as f32, t.3 as f32))
+        nearest(&self.rooms, (self.vw, self.vh), x, y)
     }
+
+    /// The one monitor this point is on, so a bubble isn't cut in two by the edge between monitors.
+    fn monitor(&self, x: f32, y: f32) -> Area { nearest(if self.rooms.is_empty() { &self.screens } else { &self.rooms }, (self.vw, self.vh), x, y) }
 
     /// The graphics device is gone. Drop everything that belonged to it; the rest is redrawn on the new one.
     pub fn forget_gpu(&mut self) {
@@ -191,7 +203,7 @@ impl Scene {
     }
 
     /// Every area this frame will paint on, with room to spare. Rare, sprawling things just use the whole desktop.
-    fn covered(&self, brains: &[Brain], props: &Props, overlay_ui: bool) -> Mask {
+    fn covered(&self, brains: &[Brain], props: &Props, overlay_ui: bool, alpha: f64) -> Mask {
         let mut m = Mask::new(self.vw as i32, self.vh as i32);
         if overlay_ui || !self.ink_order.is_empty() || !self.texts.is_empty() || !props.items.is_empty() || brains.iter().any(|b| b.mode == Mode::Pen) {
             m.fill();
@@ -228,13 +240,12 @@ impl Scene {
                 m.mark(cx - 24.0 * u, feet - 24.0 * u, cx + 24.0 * u, feet + 8.0 * u);
             }
             if let Some(bubble) = &v.bubble {
+                let at = v.at(b, alpha);
+                let (cx, feet) = ((at.0 - self.vx) as f32, (at.1 - self.vy) as f32);
                 let (w, h) = (bubble.w + 18.0 * ui, bubble.h + 18.0 * ui);
-                let (l, _, r, _) = self.around(cx, feet);
-                let left = (cx - w / 2.0).min(r - w - 4.0).max(l + 4.0);
+                let (left, top) = bubble_at(v.under, cx, feet, u, w, h, ui, self.monitor(cx, feet));
                 let spare = 24.0 * ui;
-                let (above, below) = (feet - 12.0 * u - 8.0 * ui - h, feet + 2.0 * u + 8.0 * ui + h);
-                let (top, bottom) = if b.on_ceiling() { (feet, below) } else if b.upside_down() { (above, below) } else { (above, feet - 10.0 * u) };
-                m.mark(left.min(cx) - spare, top - spare, (left + w).max(cx) + spare, bottom + spare);
+                m.mark(left.min(cx) - spare, top - 8.0 * ui - spare, (left + w).max(cx) + spare, top + h + 8.0 * ui + spare);
             }
         }
         m
@@ -255,7 +266,7 @@ impl Scene {
         let alive: HashSet<u32> = brains.iter().map(|b| b.id).collect();
         self.views.retain(|id, _| alive.contains(id));
         for b in brains {
-            self.views.entry(b.id).or_insert_with(|| View { roll: over(b), sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y), name: String::new(), tag: None });
+            self.views.entry(b.id).or_insert_with(|| View { roll: over(b), under: false, sq: 1.0, sq_v: 0.0, prev_mode: b.mode, blast: None, bubble: None, bubble_id: 0, next_zzz: 0.0, last: (b.x, b.y), cur: (b.x, b.y), name: String::new(), tag: None });
         }
         let slots: HashMap<u32, usize> = if events.is_empty() { HashMap::new() } else { brains.iter().enumerate().map(|(i, b)| (b.id, i)).collect() };
         for (id, evs) in events {
@@ -297,6 +308,10 @@ impl Scene {
             }
             update_blast(v, b, now, dt as f32, self.vx as f32, self.vy as f32);
             update_bubble(v, b, now, gpu);
+            if let Some(bubble) = &v.bubble {
+                let (cx, feet) = ((b.x - self.vx) as f32, (b.y - self.vy) as f32);
+                v.under = hangs(b.upside_down(), v.under, feet, b.unit as f32, bubble.h + 18.0 * self.ui, self.ui, nearest(if self.rooms.is_empty() { &self.screens } else { &self.rooms }, (self.vw, self.vh), cx, feet));
+            }
             if let Some(g) = gpu { if update_tag(v, b, g) { self.changed = true; } }
             v.prev_mode = b.mode;
         }
@@ -724,8 +739,7 @@ impl Scene {
             let Some(v) = self.views.get(&b.id) else { continue };
             if v.blast.is_some() { continue; }
             if b.mode == Mode::Held { held = Some(self.instances.len()); }
-            let jump = (v.cur.0 - v.last.0).abs() + (v.cur.1 - v.last.1).abs();
-            let (x, y) = if b.mode == Mode::Held || jump > 200.0 * b.unit { (b.x, b.y) } else { (lerp(v.last.0, v.cur.0, alpha), lerp(v.last.1, v.cur.1, alpha)) };
+            let (x, y) = v.at(b, alpha);
             let u = b.unit;
             let upside = b.upside_down();
             let angle = ((b.angle + v.roll) / 15.0).round() * 15.0 % 360.0;
@@ -776,7 +790,7 @@ impl Scene {
             self.drawn = [Mask::full(w, h), Mask::full(w, h)];
             self.limits = limits;
         }
-        let mut now_mask = self.covered(brains, props, wheel.is_some() || marquee.is_some());
+        let mut now_mask = self.covered(brains, props, wheel.is_some() || marquee.is_some(), alpha);
         now_mask.keep(&self.limits);
         let moved = if gpu.settling() { None } else { self.fit.next(&now_mask) };
         if let Some(frame) = moved {
@@ -822,7 +836,11 @@ impl Scene {
         }
         let mut speaking: Vec<(&Brain, &View)> = brains.iter().filter_map(|b| self.views.get(&b.id).filter(|v| v.bubble.is_some()).map(|v| (b, v))).collect();
         speaking.sort_by(|a, b| b.1.bubble.as_ref().unwrap().start.total_cmp(&a.1.bubble.as_ref().unwrap().start));
-        for (b, v) in speaking.into_iter().take(MAX_BUBBLES).rev() { draw_bubble(gpu, v, b, ox as f32, oy as f32, self.around((b.x - ox) as f32, (b.y - oy) as f32), self.ui, now, alpha)?; }
+        for (b, v) in speaking.into_iter().take(MAX_BUBBLES).rev() {
+            let at = v.at(b, alpha);
+            let (cx, feet) = ((at.0 - ox) as f32, (at.1 - oy) as f32);
+            draw_bubble(gpu, v, b.unit as f32, cx, feet, self.monitor(cx, feet), self.ui, now)?;
+        }
         if let Some(w) = wheel {
             for b in brains.iter().filter(|b| w.group.binary_search(&b.id).is_ok()) {
                 let u = b.unit as f32;
@@ -1096,19 +1114,43 @@ fn draw_particle(gpu: &Gpu, p: &Particle, ui: f32) {
     }
 }
 
+type Area = (f32, f32, f32, f32);
+
+/// The closest of these screens, or everything if none is closed.
+fn nearest(rooms: &[Tile], (w, h): (f32, f32), x: f32, y: f32) -> Area {
+    let gap = |t: &Tile| (t.0 as f32 - x).max(x - t.2 as f32).max(0.0) + (t.1 as f32 - y).max(y - t.3 as f32).max(0.0);
+    rooms.iter().min_by(|a, b| gap(a).total_cmp(&gap(b))).map_or((0.0, 0.0, w, h), |t| (t.0 as f32, t.1 as f32, t.2 as f32, t.3 as f32))
+}
+
+/// Space between a bubble and the edge of the screen. Its shadow needs a bit of it.
+const EDGE: f32 = 6.0;
+
+/// Whether the bubble hangs below him. It belongs at his mouth, so above him, or below when he's upside down. Without room
+/// for it there, it goes to the other side. `now` is where it is already: it only changes sides once there's a bit to spare.
+fn hangs(upside: bool, now: bool, feet: f32, u: f32, h: f32, ui: f32, (_, top, _, bottom): Area) -> bool {
+    let need = |here: bool| h + (8.0 + EDGE + if here { 0.0 } else { 20.0 }) * ui;
+    let above = feet - 12.0 * u - need(!now) >= top;
+    let below = feet + 2.0 * u + need(now) <= bottom;
+    if upside { below || !above } else { below && !above }
+}
+
+/// The bubble's top left corner. All of it stays on the screen, even if that covers him a little.
 #[allow(clippy::too_many_arguments)]
-fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, (left, _, right, floor): (f32, f32, f32, f32), ui: f32, now: f64, alpha: f64) -> windows::core::Result<()> {
+fn bubble_at(under: bool, cx: f32, feet: f32, u: f32, w: f32, h: f32, ui: f32, (left, top, right, bottom): Area) -> (f32, f32) {
+    let edge = EDGE * ui;
+    let y = if under { feet + 2.0 * u + 8.0 * ui } else { feet - 12.0 * u - 8.0 * ui - h };
+    ((cx - w / 2.0).min(right - w - edge).max(left + edge), y.min(bottom - h - edge).max(top + edge))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bubble(gpu: &Gpu, v: &View, u: f32, cx: f32, feet: f32, room: Area, ui: f32, now: f64) -> windows::core::Result<()> {
     let bubble = v.bubble.as_ref().unwrap();
-    let u = b.unit as f32;
-    let cx = lerp(v.last.0, v.cur.0, alpha) as f32 - ox;
-    let feet = lerp(v.last.1, v.cur.1, alpha) as f32 - oy;
     let (pad, r, tail) = (9.0 * ui, 11.0 * ui, 8.0 * ui);
     let (w, h) = (bubble.w + 2.0 * pad, bubble.h + 2.0 * pad);
-    // Upside down, his mouth is at the bottom, and there's no room above him on the ceiling anyway.
-    let under = b.on_ceiling() || (b.upside_down() && feet + 2.0 * u + tail + h + 4.0 <= floor);
-    let bottom = if under { feet + 2.0 * u } else { feet - sprites::H as f32 * u - 2.0 * u };
-    let x1 = (cx - w / 2.0).min(right - w - 4.0).max(left + 4.0);
-    let (y1, y2) = if under { (bottom + tail, bottom + tail + h) } else { (bottom - tail - h, bottom - tail) };
+    let under = v.under;
+    let (x1, y1) = bubble_at(under, cx, feet, u, w, h, ui, room);
+    let y2 = y1 + h;
+    let bottom = if under { y1 - tail } else { y2 + tail };    // where the tail points
     let base = if under { y1 + 1.0 } else { y2 - 1.0 };
     let t = (((now - bubble.start) / 0.22).min(1.0)) as f32;
     let k = 1.70158f32;
@@ -1142,11 +1184,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_of_a_bubble_stays_on_the_screen() {
+        let room = (1920.0, 0.0, 3840.0, 1080.0);
+        for (upside, ui, u) in [(false, 1.0, 9.0), (true, 1.0, 9.0), (false, 1.5, 4.0), (true, 2.0, 20.0), (false, 1.0, 150.0), (true, 1.0, 150.0)] {
+            for (w, h) in [(60.0, 40.0), (320.0, 40.0), (320.0, 220.0)] {
+                let mut under = upside;
+                for x in 0..=20 {
+                    for y in 0..=60 {
+                        let (cx, feet) = (1920.0 + x as f32 * 96.0, y as f32 * 18.0);
+                        under = hangs(upside, under, feet, u, h, ui, room);
+                        let (l, t) = bubble_at(under, cx, feet, u, w, h, ui, room);
+                        assert!(l > room.0 && l + w < room.2 && t > room.1 && t + h < room.3, "{upside} {cx} {feet}: {l} {t} {w} {h}");
+                        let covers = t < feet && t + h > feet - 10.0 * u;
+                        assert!(!covers || u > 10.0, "it only covers giants: {upside} {cx} {feet}: {t} {h}");
+                    }
+                }
+            }
+        }
+        let side = |upside, now, feet| hangs(upside, now, feet, 9.0, 40.0, 1.0, room);
+        assert!(!side(false, false, 1080.0) && side(false, false, 90.0) && side(true, true, 90.0) && !side(true, true, 1080.0));
+        assert!(!side(false, false, 165.0) && side(false, true, 165.0), "it doesn't jump back and forth in between");
+    }
+
+    #[test]
     fn bubbles_and_tags_stay_on_open_monitors() {
         let mut s = Scene::new((-1920, 0, 3840, 1080), 1.0);
         assert_eq!(s.around(1000.0, 500.0), (0.0, 0.0, 5760.0, 1080.0), "no limits while every monitor is open");
         let all = vec![(-1920, 0, 0, 1080), (0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        s.set_rooms(&[], all.clone());
+        assert_eq!(s.monitor(1900.0, 900.0), (0.0, 0.0, 1920.0, 1080.0), "a bubble stays on the monitor he's on");
         s.set_rooms(&[(-1920.0, 0.0, 0.0, 1080.0), (1920.0, 0.0, 3840.0, 1080.0)], all);
+        assert_eq!(s.monitor(1930.0, 900.0), s.around(1930.0, 900.0));
         assert_eq!(s.around(1900.0, 900.0), (0.0, 0.0, 1920.0, 1080.0));
         assert_eq!(s.around(3850.0, 900.0), (3840.0, 0.0, 5760.0, 1080.0));
     }

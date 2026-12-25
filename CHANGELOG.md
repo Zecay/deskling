@@ -20,6 +20,7 @@
 - New icons in the menu, in the colour of their section.
 - New switch to keep buddies off your windows: turn off **Walk on windows** in **Studio > World**, and they fall past your apps, down to the taskbar.
 - With negative gravity, buddies stay upside down while you hold or throw them, and turn over in the air when gravity changes sides.
+- Speech bubbles always stay on the screen, all of them. Near the top they hang below the buddy, and they're no longer cut in two between monitors.
 - Fixed buddies flickering while they jump, fly or run across the screen.
 - A buddy you're holding stays in front of the others, also while someone explodes.
 - Buddies no longer block clicks on the taskbar, and they step up onto it when an auto-hidden one slides in.
