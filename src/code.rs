@@ -33,6 +33,8 @@ const RULES: &str = "buddy.md";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Not a sign of life for this long, and it gets a reminder.
 const REMIND_AFTER: Duration = Duration::from_secs(15);
+/// It has already looked at the picture, so it's surely awake.
+const REMIND_SEEN: Duration = Duration::from_secs(8);
 const ANSWER_FOR: Duration = Duration::from_secs(40);
 const REMEMBERED: usize = 20;
 const TRY_AGAIN: Duration = Duration::from_secs(2);
@@ -44,7 +46,7 @@ const MAX_LINE: u64 = 256 * 1024;
 // ---- the app's side -------------------------------------------------------------------------
 
 /// A question, and the window it went to.
-struct Open { tell: Sender<String>, text: String, pictures: Vec<Shot>, line: u64, stirred: Instant }
+struct Open { tell: Sender<String>, text: String, pictures: Vec<Shot>, line: u64, stirred: Instant, seen: bool }
 
 /// A picture, and what the screen on it is called.
 pub type Shot = (String, Arc<Vec<u8>>);
@@ -150,7 +152,7 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
         let remind = if s.pictures.is_empty() { "" } else { "\n\n(First call look with this question number, then pass your answer to the answer tool, tags and all, also when it's [done]. What you only write in this window isn't heard.)" };
         let (line, window) = h.lines.last()?;
         window.send(json!({"ask": {"content": format!("{}{remind}", s.text), "meta": meta}}).to_string()).ok()?;
-        h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line, stirred: Instant::now() });
+        h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line, stirred: Instant::now(), seen: false });
         Some(id)
     }).ok_or(Trouble::Unreachable)?;
     let mut reminded = false;
@@ -160,10 +162,10 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
             Err(RecvTimeoutError::Disconnected) => break Err(Trouble::Unreachable),
             Err(_) if stop.load(Ordering::Relaxed) => break Err(Trouble::Cancelled),
             Err(_) => {
-                let quiet = hub(|h| h.as_ref()?.asked.get(&id).map(|o| o.stirred.elapsed())).unwrap_or_default();
+                let (quiet, patience) = hub(|h| h.as_ref()?.asked.get(&id).map(|o| (o.stirred.elapsed(), if o.seen { REMIND_SEEN } else { REMIND_AFTER }))).unwrap_or_default();
                 if quiet > ANSWER_FOR { break Err(Trouble::TooSlow); }
                 // It's done, but only wrote something in its own window, or thought this wasn't meant for it.
-                if quiet > REMIND_AFTER && !std::mem::replace(&mut reminded, true) { remind(&id, s.buddy); }
+                if quiet > patience && !std::mem::replace(&mut reminded, true) { remind(&id, s.buddy); }
             }
         }
     };
@@ -189,7 +191,7 @@ fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
     // Said twice, after a reminder perhaps. Being told it's late, it would only say it once more.
     if call["what"] == "answer" && h.over.contains(&id) { return Some(json!({"ok": true, "msg": "That one already has its answer. There's nothing left to do."})); }
     let Some(open) = h.asked.get_mut(&id) else { return Some(late) };
-    open.stirred = Instant::now();
+    (open.stirred, open.seen) = (Instant::now(), true);
     Some(match call["what"].as_str() {
         // Several pictures are all the screens it may see, so naming one doesn't need another look.
         Some("look") if open.pictures.len() > 1 || !open.pictures.is_empty() && call["screen"].as_str().map_or(true, |s| s.trim().is_empty()) => with_pictures("Their screen right now", &open.pictures),
@@ -539,7 +541,7 @@ mod tests {
     fn it_may_look_for_itself_when_a_question_turns_out_to_be_about_the_screen() {
         let (tell, _done) = channel();
         let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), over: VecDeque::new(), typed: VecDeque::new() };
-        h.asked.insert("7".into(), Open { tell, text: "and the other one?".into(), pictures: vec![("left screen".into(), Arc::new(vec![1]))], line: 1, stirred: Instant::now() });
+        h.asked.insert("7".into(), Open { tell, text: "and the other one?".into(), pictures: vec![("left screen".into(), Arc::new(vec![1]))], line: 1, stirred: Instant::now(), seen: false });
         assert_eq!(called(&mut h, 1, &json!({"call": 1, "what": "look", "question": "7"}), false).unwrap()["picture"], "AQ==");
         assert!(called(&mut h, 1, &json!({"call": 2, "what": "look", "question": "7", "screen": "right"}), false).is_none());
         assert_eq!(h.typed.pop_front(), Some(Typed::Look { asked: "and the other one?".into(), screen: "right".into(), show: false, back: Back { line: 1, call: 2 } }));

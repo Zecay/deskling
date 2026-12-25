@@ -16,7 +16,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{spots, win};
+use crate::{apps, spots, win};
 
 type At = (i32, i32);
 
@@ -31,11 +31,14 @@ const LONGEST_TEXT: usize = 1500;
 /// One thing to do. Places are pixels on the desktop.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
-    Click { at: At, right: bool, twice: bool, name: String },
+    /// `bar` is the monitor whose taskbar it's on. That one may have slid away since.
+    Click { at: At, right: bool, twice: bool, name: String, bar: Option<RECT> },
     Drag { from: At, to: At },
     Scroll { at: Option<At>, up: bool },
     Type(String),
     Keys { keys: Vec<u16>, secs: f32 },
+    /// An app, by its name in the Start menu.
+    Open(String),
     Wait(f32),
 }
 
@@ -46,7 +49,8 @@ pub enum End {
     /// You pressed something or moved the mouse, or it was stopped.
     Interrupted,
     /// It can't be done like this, so they have to find another way.
-    Refused(String),
+    /// The number says how many parts of it did happen.
+    Refused(String, usize),
     /// Only you can do this, such as typing a password.
     Yours(String),
     /// This needs your yes first. `left` is what's still to do.
@@ -257,7 +261,7 @@ fn run(acts: &[Act], sure: usize, back: isize, stop: &AtomicBool) -> End {
         match r {
             Ok(()) => {}
             Err(No::Stop) => return End::Interrupted,
-            Err(No::Cant(why)) => return End::Refused(why),
+            Err(No::Cant(why)) => return End::Refused(why, i),
             Err(No::Yours(what)) => return End::Yours(what),
             Err(No::Ask(what)) => return End::Ask { what, left: acts[i..].to_vec() },
         }
@@ -278,7 +282,8 @@ fn rest(secs: f32, stop: &AtomicBool) -> Result<(), No> {
 
 fn act_out(act: &Act, sure: bool, back: isize, stop: &AtomicBool) -> Result<(), No> {
     match act {
-        Act::Click { at, right, twice, name } => {
+        Act::Click { at, right, twice, name, bar } => {
+            if let Some(area) = bar { show_taskbar(*at, area, stop)?; }
             free(*at, stop)?;
             if !sure {
                 let there = spots::at_point(at.0, at.1).map(|t| t.name).unwrap_or_default();
@@ -321,6 +326,7 @@ fn act_out(act: &Act, sure: bool, back: isize, stop: &AtomicBool) -> Result<(), 
             }
             Ok(())
         }
+        Act::Keys { keys, .. } if keys[..] == [VK_LWIN.0] => open_start(stop),
         Act::Keys { keys, secs } => {
             may_type(back, stop)?;
             let enter = keys.contains(&VK_RETURN.0);
@@ -341,6 +347,7 @@ fn act_out(act: &Act, sure: bool, back: isize, stop: &AtomicBool) -> Result<(), 
             let _held = Held::keys(keys)?;
             rest(secs.clamp(0.04, LONGEST_HOLD), stop)
         }
+        Act::Open(name) => open(name, sure, stop),
         Act::Wait(secs) => rest(*secs, stop),
     }
 }
@@ -373,13 +380,79 @@ fn free(at: At, stop: &AtomicBool) -> Result<(), No> {
     }
 }
 
+fn front() -> isize { unsafe { GetForegroundWindow() }.0 as isize }
+
+/// The Start menu opens over anything, so it doesn't matter which window is in front. What comes next is typed there, so it
+/// has to be open first.
+fn open_start(stop: &AtomicBool) -> Result<(), No> {
+    let was = front();
+    // Pressing it once more would close it.
+    if was != 0 && ["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe"].contains(&win::program_of(was).as_str()) { return Ok(()); }
+    drop(Held::keys(&[VK_LWIN.0])?);
+    let began = Instant::now();
+    while front() == was {
+        if began.elapsed() > Duration::from_millis(2000) { return cant("the Start menu didn't open. To open an app, use [open its name] instead"); }
+        rest(0.05, stop)?;
+    }
+    rest(0.25, stop)
+}
+
+/// Opens an app that's in the Start menu, and waits for its window.
+fn open(name: &str, sure: bool, stop: &AtomicBool) -> Result<(), No> {
+    let list = apps::all();
+    let Some(app) = apps::find(&list, name) else {
+        let near = apps::alike(&list, name);
+        let near = if near.is_empty() { String::new() } else { format!(". There's {}", near.join(", ")) };
+        return Err(No::Cant(format!("no app called \"{name}\" is installed on this PC{near}")));
+    };
+    if !may_open(app) { return Err(No::Cant(format!("{} is off limits, for safety", app.name))); }
+    if !sure && serious(&app.name) { return Err(No::Ask(format!("open \"{}\"", app.name))); }
+    rest(0.0, stop)?;
+    let (was, there) = (front(), win::app_windows());
+    if !apps::open(app) { return Err(No::Cant(format!("Windows couldn't open {}", app.name))); }
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(6) {
+        rest(0.1, stop)?;
+        if let Some(new) = win::app_windows().into_iter().find(|w| !there.contains(w)) {
+            rest(0.6, stop)?;
+            if front() != new { win::bring_up(new); }
+            break;
+        }
+        // It was open already and only came to the front.
+        if front() != was && front() != 0 && !win::is_ours(front()) { break; }
+    }
+    rest(0.4, stop)
+}
+
+/// Only real apps: no terminals, scripts, system tools or password managers.
+fn may_open(app: &apps::App) -> bool {
+    let file = app.target.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    let (stem, kind) = file.rsplit_once('.').unwrap_or((&file, ""));
+    let closed = |t: &str| PRIVATE.contains(&t) || COMMANDS.contains(&t);
+    let id: String = app.id.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    let words: Vec<String> = app.name.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect();
+    let last = app.id.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    !closed(stem) && !closed(last.trim_end_matches(".exe")) && !words.iter().any(|w| closed(w)) && (kind.is_empty() || ["exe", "url"].contains(&kind))
+        && !["terminal", "powershell", "commandprompt", "ubuntu", "debian", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "protonpass", "nordpass", "enpass"].iter().any(|b| id.contains(b) || words.concat().contains(b))
+}
+
+/// A taskbar that hides itself comes back for a pointer at the very edge of the screen.
+fn show_taskbar(at: At, area: &RECT, stop: &AtomicBool) -> Result<(), No> {
+    if win::taskbar_shown(*area).is_some() { return Ok(()); }
+    glide((at.0, if at.1 > (area.top + area.bottom) / 2 { area.bottom - 1 } else { area.top }), stop)?;
+    let began = Instant::now();
+    while win::taskbar_shown(*area).is_none() && began.elapsed() < Duration::from_millis(1500) { rest(0.05, stop)?; }
+    rest(0.2, stop)
+}
+
 fn may_type(back: isize, stop: &AtomicBool) -> Result<(), No> {
-    let front = || unsafe { GetForegroundWindow() }.0 as isize;
-    if (front() == 0 || win::is_ours(front())) && back != 0 {
+    if (front() == 0 || win::is_ours(front())) && back != 0 && off_limits(back).is_none() {
         unsafe { let _ = SetForegroundWindow(HWND(back as *mut _)); }
         rest(0.2, stop)?;
     }
-    off_limits(front()).map_or(Ok(()), |why| Err(No::Cant(why)))
+    // One of ours in front, over a window that's off limits: that one is the reason.
+    let why = off_limits(front()).map(|why| if win::is_ours(front()) { off_limits(back).unwrap_or(why) } else { why });
+    why.map_or(Ok(()), |why| Err(No::Cant(format!("{why}, and that's the window in front. First click the one you want to type in, or use [open its name] to open an app"))))
 }
 
 /// Moves the pointer there the way a hand would, so you can follow it.
@@ -437,6 +510,25 @@ impl Drop for Held { fn drop(&mut self) { let _ = send(&self.0); } }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "really opens Character Map"]
+    fn an_app_really_opens() {
+        let (there, began) = (win::app_windows(), Instant::now());
+        let went = open("character map", false, &AtomicBool::new(false)).is_ok();
+        let new: Vec<String> = win::app_windows().into_iter().filter(|w| !there.contains(w)).map(win::program_of).collect();
+        println!("went {went} in {:?}, new windows {new:?}", began.elapsed());
+        assert!(went && new.contains(&"charmap.exe".to_string()));
+    }
+
+    #[test]
+    fn only_real_apps_can_be_opened() {
+        let app = |name: &str, id: &str, target: &str| apps::App { name: name.into(), id: id.into(), target: target.into() };
+        for a in [app("Roblox Player", "roblox-player", r"C:\Users\me\AppData\Local\Roblox\Versions\version-1\RobloxPlayerBeta.exe"), app("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App", ""),
+            app("My Game", "{7C5A40EF}\\My Game.url", "steam://rungameid/1.url"), app("Microsoft Edge", "MSEdge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")] { assert!(may_open(&a), "{}", a.name); }
+        for a in [app("Command Prompt", "{1AC14E77}\\cmd.exe", r"C:\Windows\system32\cmd.exe"), app("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", ""), app("Windows PowerShell", "{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe", ""),
+            app("Registry Editor", "{F38BF404}\\regedit.exe", ""), app("Handy tool", "tool", r"C:\tools\clean.bat"), app("Dev Prompt", "x", r"C:\Windows\System32\cmd.exe"), app("Bitwarden", "com.bitwarden.desktop", r"C:\b\Bitwarden.exe"), app("Git Bash", "git", r"C:\Git\git-bash.exe"), app("Claude", "Claude_pzs8sxrjxfjjc!Claude", "")] { assert!(!may_open(&a), "{}", a.name); }
+    }
 
     #[test]
     fn only_harmless_keys_can_be_pressed() {

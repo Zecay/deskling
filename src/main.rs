@@ -10,6 +10,7 @@
 mod accounts;
 mod ai;
 mod app;
+mod apps;
 mod bar;
 mod brain;
 mod code;

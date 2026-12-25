@@ -322,6 +322,18 @@ pub fn top_window_on(area: RECT, except: HWND) -> HWND {
     found
 }
 
+/// Every app window that's open, on any monitor.
+pub fn app_windows() -> Vec<isize> {
+    let mut found = Vec::new();
+    front_to_back(|w, _| { if is_app_window(w) { found.push(w.0 as isize); } true });
+    found
+}
+
+/// Puts a window over the others without giving it the keyboard. Windows keeps what a background app opens behind the rest.
+pub fn bring_up(window: isize) {
+    for place in [HWND_TOPMOST, HWND_NOTOPMOST] { unsafe { let _ = SetWindowPos(HWND(window as *mut c_void), place, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+}
+
 /// Menus and other small windows this app has open on top of its window.
 pub fn menus_of(window: isize) -> Vec<isize> {
     let (mine, mut found) = (owner(HWND(window as *mut c_void)), Vec::new());
@@ -341,6 +353,9 @@ pub fn taskbar_on(area: RECT) -> Option<isize> {
     front_to_back(|w, r| { if matches!(class_name(w).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && center_in(r, &area) { found = Some(w.0 as isize); } found.is_none() });
     found
 }
+
+/// Where the taskbar on this monitor is, while it's in view.
+pub fn taskbar_shown(area: RECT) -> Option<RECT> { taskbar_on(area).map(|w| frame_rect(HWND(w as *mut c_void))) }
 
 /// Where a window is right now, or None while you can't see it.
 pub fn place_of(window: isize) -> Option<(i32, i32)> {

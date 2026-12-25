@@ -68,10 +68,12 @@ impl Shot {
 
 /// The monitors they look at, and the window in front on each. `area`, `window` and `front` are about the first one, or
 /// about the one you're using.
-pub(super) struct Sight { area: RECT, window: HWND, front: String, shots: Vec<(String, RECT)>, fronts: Vec<(HWND, RECT)>, about: String }
+pub(super) struct Sight { area: RECT, window: HWND, front: String, shots: Vec<(String, RECT)>, fronts: Vec<(HWND, RECT)>, about: String,
+    /// Each monitor with a taskbar in view, and where that is.
+    bars: Vec<(RECT, RECT)> }
 
 /// What was in the last pictures: everything that can be clicked, what part of the desktop each one shows, and the window in front.
-struct Seen { spots: Vec<Spot>, shots: Vec<(String, RECT)>, front: isize }
+struct Seen { spots: Vec<Spot>, shots: Vec<(String, RECT)>, front: isize, bars: Vec<(RECT, RECT)> }
 
 impl Sight {
     /// The finished pictures with their names.
@@ -122,6 +124,8 @@ pub(super) struct Talk {
     pub everyone: bool,              // you were talking to all of them last time
     attention: f64,                  // until when the buddies being talked to stand still
     history: HashMap<u32, Vec<Message>>,
+    /// The last things they did on your PC: what you asked for, how it ended and when. Because then you say "try again".
+    last: Vec<(String, String, f64)>,
     ear: Option<Ear>,
     heard_at: f64,
     quiet_until: f64,
@@ -427,7 +431,7 @@ impl App {
         let rect = |a: (i32, i32, i32, i32)| RECT { left: a.0, top: a.1, right: a.2, bottom: a.3 };
         let shots: Vec<(String, RECT)> = places.iter().filter_map(|i| Some((screens::call(&self.monitors, *i), rect(self.monitors.get(*i)?.area)))).collect();
         let mut about = self.about(places);
-        let Some(first) = shots.first().map(|s| s.1) else { return Sight { area, window: self.talk.before, front, shots: vec![("screen".into(), area)], fronts: vec![(self.talk.before, area)], about } };
+        let Some(first) = shots.first().map(|s| s.1) else { return Sight { area, window: self.talk.before, front, shots: vec![("screen".into(), area)], fronts: vec![(self.talk.before, area)], about, bars: Vec::new() } };
         let here = self.here();
         let fronts: Vec<(HWND, RECT)> = places.iter().zip(&shots).map(|(i, s)| (if *i == here && self.talk.before != except { self.talk.before } else { win::top_window_on(s.1, except) }, s.1)).collect();
         let name = |w: HWND| if w == self.talk.before { front.clone() } else if w.0.is_null() { String::new() } else { eyes::title(w) };
@@ -436,7 +440,8 @@ impl App {
         }
         // With several of them, the one you're using says the most.
         let window = if places.contains(&here) && self.talk.before != except { self.talk.before } else { fronts[0].0 };
-        Sight { area: first, window, front: name(window), shots, fronts, about }
+        let bars = shots.iter().filter_map(|s| Some((s.1, win::taskbar_shown(s.1)?))).collect();
+        Sight { area: first, window, front: name(window), shots, fronts, about, bars }
     }
 
     /// Which screens these are, and which others there are, so nobody claims to see something that isn't in the picture.
@@ -504,7 +509,10 @@ impl App {
                 self.end_walk();
                 // Nobody touches anything unless Esc works.
                 let Some(watch) = Watch::new() else { self.refuse(goal, "Windows won't let me notice your Esc key right now, so I'd rather not touch anything.".into()); return };
-                self.talk.walk = Some(Walk { goal, said: Vec::new(), again: None, task: Some(Task { job: None, _watch: watch, glow: Vec::new(), next: None, ask: None, paused: false, line: None, steps: 0, misses: 0, began: self.now }) });
+                let now = self.now;
+                self.talk.last.retain(|l| now - l.2 < 600.0);
+                let said = self.talk.last.iter().map(|l| format!("(Before this they asked: \"{}\". It ended with: \"{}\")", l.0, l.1)).collect();
+                self.talk.walk = Some(Walk { goal, said, again: None, task: Some(Task { job: None, _watch: watch, glow: Vec::new(), next: None, ask: None, paused: false, line: None, steps: 0, misses: 0, began: self.now }) });
                 self.light_up();
                 self.walk_on();
             }
@@ -577,12 +585,14 @@ impl App {
                 Deed::Click { at, right, twice } => {
                     let (p, name) = self.place_of(*at)?;
                     let n = format!("{} {}", if *right { "right clicked" } else if *twice { "double clicked" } else { "clicked" }, called(at, name.clone(), p));
-                    (Act::Click { at: p, right: *right, twice: *twice, name }, n)
+                    let bar = self.talk.seen.as_ref().and_then(|s| s.bars.iter().find(|b| inside(&b.1, p))).map(|b| b.0);
+                    (Act::Click { at: p, right: *right, twice: *twice, name, bar }, n)
                 }
                 Deed::Drag { from, to } => (Act::Drag { from: self.place_of(*from)?.0, to: self.place_of(*to)?.0 }, "dragged something".into()),
                 Deed::Scroll { at, up } => (Act::Scroll { at: match at { Some(p) => Some(self.place_of(*p)?.0), None => self.talk.seen.as_ref().and_then(|s| win::place_of(s.front)).map(|c| (c.0 + 200, c.1 + 200)).filter(|c| self.monitors.iter().any(|m| c.0 > m.area.0 && c.0 < m.area.2 && c.1 > m.area.1 && c.1 < m.area.3)) }, up: *up }, format!("scrolled {}", if *up { "up" } else { "down" })),
                 Deed::Type(t) => (Act::Type(t.clone()), format!("typed \"{}\"", t.chars().take(80).collect::<String>())),
                 Deed::Keys { keys, secs } => (Act::Keys { keys: hands::keys(keys)?, secs: *secs }, if *secs > 0.2 { format!("held {keys} for {secs} seconds") } else { format!("pressed {keys}") }),
+                Deed::Open(t) => (Act::Open(t.clone()), format!("opened \"{t}\"")),
                 Deed::Wait(s) => (Act::Wait(*s), format!("waited {s} seconds")),
             };
             acts.push(act);
@@ -601,6 +611,7 @@ impl App {
         let line = Line { coat, text: reply.text.clone(), trick: String::new(), failed: false };
         if reply.done || reply.doing.stuck {
             let Some(goal) = self.talk.walk.as_ref().map(|w| w.goal.clone()) else { return };
+            if let Some(t) = self.task() { t.line = Some(line.clone()); }
             self.end_walk();
             if let Some(b) = &mut self.bar { b.say(Some(Said { asked: goal.clone(), lines: vec![line], ..Said::default() })); }
             if reply.done { if let Some(i) = self.index_of(a.buddy) { let _ = self.crew.brains[i].act("happy"); } }
@@ -620,7 +631,7 @@ impl App {
         t.steps += 1;
         if reply.doing.ask {
             let all = acts.len();
-            t.ask = Some((if note.is_empty() { reply.text } else { format!("{} (Next: they {})", reply.text, note.replace("clicked", "click").replace("pressed", "press").replace("typed", "type").replace("dragged", "drag").replace("scrolled", "scroll").replace("waited", "wait")) }, acts, all));
+            t.ask = Some((if note.is_empty() { reply.text } else { format!("{} (Next: they {})", reply.text, note.replace("clicked", "click").replace("opened", "open").replace("pressed", "press").replace("typed", "type").replace("dragged", "drag").replace("scrolled", "scroll").replace("waited", "wait")) }, acts, all));
             self.show_task(false);
             self.show_card(Some(Notice::Sure));
             return;
@@ -691,7 +702,8 @@ impl App {
             }
             End::Interrupted if hands::escaped() => self.stop_walk(),
             End::Interrupted => self.pause_task("You took over, so I'm waiting.".into(), false),
-            End::Refused(why) => self.miss(&why),
+            End::Refused(why, 0) => self.miss(&format!("{why}. So nothing of that step happened")),
+            End::Refused(why, n) => self.miss(&format!("{why}. Only the first {n} of that step happened")),
             End::Yours(what) => self.pause_task(what, false),
             End::Ask { what, left } => { t.ask = Some((format!("They want to {what}. Is that okay?"), left, 1)); self.show_card(Some(Notice::Sure)); }
         }
@@ -752,7 +764,10 @@ impl App {
     }
 
     fn end_walk(&mut self) {
-        self.talk.walk = None;
+        if let Some(Walk { goal, task: Some(t), .. }) = self.talk.walk.take() {
+            self.talk.last.push((goal, t.line.as_ref().map_or("They stopped it.".into(), |l| l.text.clone()), self.now));
+            if self.talk.last.len() > 3 { self.talk.last.remove(0); }
+        }
         self.talk.aim = None;
         self.talk.seen = None;
     }
@@ -1237,7 +1252,7 @@ impl App {
         let mut msg = format!("Their screen right now. {}", s.sight.about.replace(" my ", " their ").replace("but I'd have to ask for that one, or for both screens", "with screen set to its name or to \"both\", if that's what they mean"));
         let help = s.sight.help(&s.spots, true, None);
         msg += &help.note();
-        self.talk.seen = Some(Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize });
+        self.talk.seen = Some(Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize, bars: s.sight.bars.clone() });
         self.talk.help = Some(help);
         code::show(back, Ok((&msg, &pictures)));
     }
@@ -1259,7 +1274,7 @@ impl App {
         let exact = self.wish().online();
         let steps = self.talk.walk.as_ref().map(|w| Steps { goal: w.goal.clone(), said: w.said.clone(), hands: w.task.is_some() });
         let help = asked_where.then(|| s.sight.help(&s.spots, exact, steps));
-        self.talk.seen = help.is_some().then(|| Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize });
+        self.talk.seen = help.is_some().then(|| Seen { spots: s.spots, shots: s.sight.shots.clone(), front: s.sight.window.0 as isize, bars: s.sight.bars.clone() });
         let shots = s.sight.pictures(jpeg);
         let front = if shots.len() > 1 { String::new() } else { s.sight.front };
         self.question(s.text, Some(Picture { shots, front, about: s.sight.about }), help);

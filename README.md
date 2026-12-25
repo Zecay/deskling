@@ -94,12 +94,12 @@ Buddies can also do tricks when you ask, like dancing, drawing a heart or coming
 
 ### Let them use your PC
 
-Ask for something like "open Edge" or "go in Roblox and play my game", and a buddy does it for you: they look at your screens, click or type, and look again until it's done. This is **off by default**. The first time you ask, a card asks you to allow it, or you can turn on **May click and type for you** in **Studio > AI chat**.
+Ask for something like "open Edge" or "go in Roblox and play my game", and a buddy does it for you: they look at your screens, open the app, click or type, and look again until it's done. This is **off by default**. The first time you ask, a card asks you to allow it, or you can turn on **May click and type for you** in **Studio > AI chat**.
 
 - **You see it:** the edge of every screen glows, with "Deskling (model name) is using your computer".
 - **You stop it:** press **Esc**, or **Stop** in the talk bar. Use your own mouse or keyboard and they pause until you press **Go on**. They also pause after 40 steps or 15 minutes.
 - **They ask first** before clicking a button like Delete, Buy or Send, or sending a chat message. They recognise these by name, so in games and drawings, where nothing has a readable name, it's up to the model to ask.
-- **Off limits:** command windows, Task Manager, the registry, password managers, password boxes, Claude and Deskling itself.
+- **Off limits,** also for opening: command windows, Task Manager, the registry, password managers, password boxes, Claude and Deskling itself.
 
 AI makes mistakes, and text on a web page can try to trick it. So stay and watch, and don't use it for money or anything you can't undo. Pictures of every screen you allow go to the model you chose after each step. Each step takes a few seconds, so it's too slow for fast games. Many online games forbid automated play, so check the rules first. It can't click apps that run as administrator.
 

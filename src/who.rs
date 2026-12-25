@@ -117,7 +117,7 @@ pub fn wants_a_hand(text: &str) -> Hand {
 /// A plain request to do something on the PC, such as "open Edge" or "click export for me". Anything less clear is left to
 /// the model, which can still offer it.
 fn wants_it_done(w: &[&str], t: &str) -> bool {
-    const LEAD_IN: [&str; 25] = ["please", "pls", "can", "could", "would", "will", "you", "u", "now", "hey", "hi", "ok", "okay", "and", "then", "just", "go", "ahead", "to", "try", "puoi", "per", "favore", "also", "so"];
+    const LEAD_IN: [&str; 38] = ["bro", "bruh", "dude", "man", "yo", "comon", "cmon", "c'mon", "yeah", "yes", "plz", "buddy", "again", "please", "pls", "can", "could", "would", "will", "you", "u", "now", "hey", "hi", "ok", "okay", "and", "then", "just", "go", "ahead", "to", "try", "puoi", "per", "favore", "also", "so"];
     const ASKING: [&str; 16] = ["how", "what", "whats", "why", "who", "when", "should", "don't", "dont", "never", "is", "are", "did", "come", "cosa", "perché"];
     let has = |list: &[&str]| list.iter().any(|p| t.contains(p));
     let lead = w.iter().take_while(|x| LEAD_IN.contains(x)).count();
@@ -224,7 +224,7 @@ mod tests {
     fn asking_for_a_hand_is_noticed() {
         for text in ["Walk me through changing my wallpaper", "guide me please", "show me how to export this", "explain it step by step", "guidami passo passo"] { assert_eq!(wants_a_hand(text), Hand::Walk, "{text}"); }
         for text in ["Where do I click to save?", "where's the export button?", "which button makes it bold?", "what should I click", "show me where", "point at the save button", "highlight the settings", "dove devo cliccare?", "highlight something like a text", "so you really cant highlight stuff?", "can u highlight the title", "evidenzia il titolo", "point out the error"] { assert_eq!(wants_a_hand(text), Hand::Point, "{text}"); }
-        for text in ["open edge", "Can you open Roblox please", "click export for me", "type hello there", "go in roblox and play my game", "use my computer to find a photo", "press play", "play my game", "double click the folder", "can you close this tab for me", "puoi aprire", "apri Edge"].into_iter().filter(|t| *t != "puoi aprire") { assert_eq!(wants_a_hand(text), Hand::Do, "{text}"); }
+        for text in ["open edge", "comon bro open roblox", "bro open roblox for me", "Can you open Roblox please", "click export for me", "type hello there", "go in roblox and play my game", "use my computer to find a photo", "press play", "play my game", "double click the folder", "can you close this tab for me", "puoi aprire", "apri Edge"].into_iter().filter(|t| *t != "puoi aprire") { assert_eq!(wants_a_hand(text), Hand::Do, "{text}"); }
         for text in ["what type of dog is this", "how do I open a jar", "why won't it open", "draw a heart for me", "write a poem for me", "don't click anything", "open", "play dead", "press release ideas", "type of cheese", "go to sleep", "you are right", "right"] { assert_eq!(wants_a_hand(text), Hand::No, "{text}"); }
         for text in ["what do you see on my screen?", "where is Paris?", "what's the point to all this?", "do a backflip", "how do I cook rice?", "the highlight of my day", "what was your highlight?", ""] { assert_eq!(wants_a_hand(text), Hand::No, "{text}"); }
     }
