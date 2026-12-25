@@ -6,7 +6,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -305,15 +307,23 @@ pub fn repair_startup() {
     if starts_with_windows() && !std::path::Path::new(command_path(&command)).exists() { set_start_with_windows(true); }
 }
 
-/// Starts or stops Windows' own voice typing, the same as pressing Win+H.
-pub fn voice_typing() {
-    let key = |k: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
-    unsafe { SendInput(&[key(VK_LWIN, false), key(VK_H, false), key(VK_H, true), key(VK_LWIN, true)], size_of::<INPUT>() as i32); }
-}
-
-/// Held keys would turn Win+H into a different shortcut.
-pub fn modifiers_down() -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0 })
+/// The text on the clipboard, only read when the user presses "Paste key".
+pub fn clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let (at, most) = (GlobalLock(mem) as *const u16, GlobalSize(mem) / 2);
+            if at.is_null() { return None; }
+            let all = std::slice::from_raw_parts(at, most.min(4096));
+            let text = String::from_utf16_lossy(&all[..all.iter().position(|c| *c == 0).unwrap_or(all.len())]);
+            let _ = GlobalUnlock(mem);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
 }
 
 /// Opens a page in the user's browser, after they clicked a button for it.

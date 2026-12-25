@@ -19,7 +19,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::ai::{self, Ai, Endpoint};
+use crate::accounts;
+use crate::ai::{self, Ai, Can, Pull};
+use crate::net::Endpoint;
 use crate::win;
 use crate::brain::{Brain, Mode, Tune, LINE_KEYS, SPEECH_BUILT_IN, SPEECH_ONLY_MINE};
 use crate::crowd::MAX_BUDDIES;
@@ -40,7 +42,7 @@ pub const PAGES: [(&str, &str, &str); 9] = [
     (icon::ABOUT, "About", "Controls, hotkeys and privacy"),
     (icon::SPEECH, "Speech", "Write what your crew says, and when"),
     (icon::CREW, "Crew", "Who lives on your desktop, and what they're called"),
-    (icon::AI, "AI chat", "Talk to your buddies with a model on your own PC"),
+    (icon::AI, "AI chat", "Talk to your buddies, out loud or by typing"),
 ];
 const LOOK: usize = 0;
 const WORLD: usize = 2;
@@ -50,7 +52,7 @@ pub const AI: usize = 8;
 const NAV: [(&str, &[usize]); 3] = [("Buddies", &[LOOK, 1, 6, AI, CREW]), ("Desktop", &[WORLD, 3]), ("App", &[4, 5])];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Field { Phrase(usize), New, Line(usize), Name(u32), Style, Address }
+enum Field { Phrase(usize), New, Line(usize), Name(u32), Style, Address, Site }
 
 const WIDTH: f32 = 980.0;
 const HEIGHT: f32 = 690.0;
@@ -589,7 +591,7 @@ impl Ui<'_> {
             *focus = Some(me);
         }
         let mut entered = false;
-        let most = match me { Field::Name(_) => MAX_NAME, Field::Style => MAX_STYLE, _ => MAX_LINE };
+        let most = match me { Field::Name(_) => MAX_NAME, Field::Style | Field::Site => MAX_STYLE, _ => MAX_LINE };
         if *focus == Some(me) {
             let input = self.input;
             for &c in &input.chars {
@@ -679,7 +681,7 @@ impl Ui<'_> {
 
 #[derive(Default)]
 pub struct Out {
-    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub open: Option<&'static str>,
+    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub paste_key: bool, pub remove_key: bool, pub download: bool, pub stop_download: bool, pub open: Option<&'static str>,
     pub import: Option<Slot>, pub delete: Option<(Slot, String)>,
 }
 
@@ -699,6 +701,7 @@ pub struct Studio {
     active: Option<u32>,
     grabbed: f32,                // where on the scroll bar it was grabbed
     focus: Option<Field>,
+    all_models: bool,            // the whole list of models, not just the first few
     numbers: Numbers,
     draft: String,
     on_top: bool,
@@ -741,7 +744,7 @@ impl Studio {
             let _ = SetForegroundWindow(hwnd);
             let now = Instant::now();
             Ok(Studio { hwnd, factory, target: None, art: HashMap::new(), fonts, k, page: page.min(PAGES.len() - 1), scroll: [0.0; PAGES.len()], aim: 0.0, extent: 0.0, active: None, grabbed: 0.0,
-                        focus: None, numbers: Numbers::default(), draft: String::new(), on_top: false, began: now, last: now, turned: now, anim: HashMap::new(), warn: None, again: false, moving: false, count: 0, reveal: None, ai_seen: 0 })
+                        focus: None, all_models: false, numbers: Numbers::default(), draft: String::new(), on_top: false, began: now, last: now, turned: now, anim: HashMap::new(), warn: None, again: false, moving: false, count: 0, reveal: None, ai_seen: 0 })
         }
     }
 
@@ -773,6 +776,8 @@ impl Studio {
 
     pub fn hwnd(&self) -> HWND { self.hwnd }
     pub fn page(&self) -> usize { self.page }
+    /// Someone is still typing the address of their own service.
+    pub fn typing_address(&self) -> bool { self.focus == Some(Field::Site) }
     pub fn is_on_top(&self) -> bool { self.on_top }
     pub fn focused(&self) -> bool { unsafe { GetForegroundWindow() == self.hwnd } }
 
@@ -923,7 +928,7 @@ impl Studio {
             3 => page_menu(&mut ui, s, &mut out),
             4 => page_general(&mut ui, s),
             5 => page_about(&mut ui),
-            AI => page_ai(&mut ui, s, brain, &mut self.focus, &mut out, t),
+            AI => page_ai(&mut ui, s, brain, &mut self.focus, &mut self.all_models, &mut out, t),
             _ => page_speech(&mut ui, s, &mut self.draft, &mut self.focus, &mut out, t),
         }
         let extent = ui.y - start + 14.0 * k;
@@ -1336,96 +1341,215 @@ fn page_crew(ui: &mut Ui, s: &mut Settings, crew: &mut [Brain], focus: &mut Opti
     found
 }
 
-fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, out: &mut Out, t: f64) {
+/// How many models are listed until you ask for all of them.
+const FEW: usize = 6;
+
+fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, all_models: &mut bool, out: &mut Out, t: f64) {
     let k = ui.k;
     if ui.input.pressed { *focus = None; }
     ui.begin("");
-    ui.toggle("AI chat", "Buddies answer using a free AI model that runs on your PC", &mut s.ai);
+    ui.toggle("AI chat", "Talk to your buddies, and they talk back", &mut s.ai);
     if !s.ai {
         ui.row(0.0);
-        ui.para("Type or speak to a buddy and they answer in a speech bubble. They can dance, jump, draw a heart or come over when you ask.");
-        ui.para("It uses a model app on your own PC, such as Ollama or LM Studio. No account, no cost, and nothing you type leaves your PC.");
+        ui.para("Type or speak to one buddy or all of them, and they answer in a speech bubble. They can dance, jump, draw a heart or come over when you ask.");
+        ui.para("It uses a free AI model on your own PC, so nothing you say leaves it. If you'd rather use your own Claude, ChatGPT or Gemini account, you can connect that too.");
         ui.end();
         return;
     }
-    let count: usize = ai.servers.iter().map(|a| a.models.len()).sum();
-    let picked = ai::choose(&ai.servers, &s.ai_model).map(|(a, m)| (a.name.clone(), m.to_string()));
-    let bad_address = !s.ai_address.trim().is_empty() && Endpoint::parse(&s.ai_address).is_none();
-    let (color, status) = if bad_address { (BAD, "That address isn't on this PC".to_string()) }
-        else if let Some(a) = ai.servers.iter().find(|a| !a.models.is_empty()) {
+    let w = s.wish();
+    let online = w.online();
+    let name = accounts::name(&w.source);
+    let servers: Vec<&ai::Server> = if online { ai.known.account.iter().collect() } else { ai.known.local.iter().collect() };
+    let count: usize = servers.iter().map(|a| a.models.len()).sum();
+    let picked = ai.known.choose(&w).map(|(a, m)| (a.name.clone(), m.to_string()));
+    let bad_address = !online && !s.ai_address.trim().is_empty() && Endpoint::parse(&s.ai_address).is_none();
+    let (color, status) = if online {
+        if let Some(why) = &ai.account_problem { (BAD, why.clone()) }
+        else if let Some((_, m)) = &picked { (GOOD, format!("{name} is connected and answers with {m}")) }
+        else if ai.connecting { (WAIT, format!("Connecting to {name}...")) }
+        else if w.source == accounts::OTHER && accounts::site(&w.source, &w.address).is_none() { (WAIT, "Type your service's address below".into()) }
+        else if w.source == accounts::OTHER { (WAIT, "Press Enter to connect".into()) }
+        else { (WAIT, format!("Add your {name} key below to connect")) }
+    } else if bad_address { (BAD, "That address isn't on this PC".to_string()) }
+        else if let Some(a) = servers.iter().find(|a| !a.models.is_empty()) {
             (GOOD, format!("{} is ready with {count} {}", a.name, if count == 1 { "model" } else { "models" }))
         }
-        else if let Some(a) = ai.servers.first() { (WAIT, format!("{} is running, but has no models yet", a.name)) }
+        else if let Some(a) = servers.first() { (WAIT, format!("{} is running, but has no models yet", a.name)) }
         else if ai.looked.is_none() { (WAIT, "Looking for a model app...".to_string()) }
         else { (WAIT, "No model app is running yet".to_string()) };
-    let y = ui.row(46.0);
-    ui.light(ui.x + 8.0 * k, y + 23.0 * k, 16.0 * k, 16.0 * k, alpha(color, 0.55));
-    ui.dot(ui.x + 8.0 * k, y + 23.0 * k, 4.5 * k, color);
-    ui.text(&status, &ui.f.body, ui.x + 28.0 * k, y + 13.0 * k, ui.w - 28.0 * k, 24.0 * k, INK);
+    light_row(ui, &status, color);
     if count > 0 {
         if ui.buttons(&["Talk to a buddy"], true).is_some() { out.talk = true; }
         ui.note("Or right-click one and pick Play > Talk. Ctrl+Alt+Shift+T types, Ctrl+Alt+Shift+V speaks.", MUTED);
     }
     ui.end();
-    if count == 0 && !bad_address {
+
+    ui.begin("Who answers");
+    let mut mine = u8::from(online);
+    ui.choice("AI runs on", &["This PC", "My own account"], &mut mine);
+    if mine != u8::from(online) {
+        // Back to the service that already has a key, if there is one.
+        let first = accounts::PROVIDERS.iter().map(|p| p.id).find(|id| ai.tails.contains_key(*id)).unwrap_or("claude");
+        s.ai_source = if mine == 1 { first.into() } else { String::new() };
+    }
+    if online {
+        let ids: Vec<&str> = accounts::PROVIDERS.iter().map(|p| p.id).chain([accounts::OTHER]).collect();
+        let names: Vec<&str> = accounts::PROVIDERS.iter().map(|p| p.name).chain(["Other"]).collect();
+        let now = ids.iter().position(|i| *i == w.source).unwrap_or(0) as u8;
+        let mut pick = now;
+        ui.choice("Service", &names, &mut pick);
+        if pick != now && mine == 1 { s.ai_source = ids[pick as usize].into(); }
+        if w.source == accounts::OTHER {
+            let (x, w) = (ui.x, ui.w);
+            let y = ui.row(54.0) + 10.0 * k;
+            ui.label("Address", y, 34.0);
+            if ui.field(x + LABEL * k, y, w - LABEL * k, &mut s.ai_site, "https://example.com/v1", Field::Site, focus, t) { *focus = None; }
+        }
+        let y = ui.row(46.0);
+        ui.label("Key", y, 46.0);
+        let tail = ai.tails.get(&w.source);
+        let shown = match tail { Some(t) => format!("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022} {t}"), None if w.source == accounts::OTHER => "None. Some services don't need one".into(), None => "None yet".into() };
+        ui.text(&shown, &ui.f.body, ui.x + LABEL * k, y + 13.0 * k, ui.w - LABEL * k, 22.0 * k, if tail.is_some() { INK } else { MUTED });
+        let page = accounts::provider(&w.source).map(|p| p.keys);
+        let labels: &[&str] = match (tail.is_some(), page) { (true, _) => &["Remove key", "Paste a new key"], (_, Some(_)) => &["Paste key", "Get a key"], _ => &["Paste key"] };
+        match (ui.buttons(labels, tail.is_none()), tail.is_some()) {
+            (Some(0), false) | (Some(1), true) => out.paste_key = true,
+            (Some(0), true) => out.remove_key = true,
+            (Some(_), false) => out.open = page,
+            _ => {}
+        }
+        ui.note("Copy your key, then press Paste key. Windows keeps it encrypted for your user account, and it's only ever sent to this service.", MUTED);
+        ui.note(&format!("This runs online: {} gets what you say to your buddies and may charge your account for it.", accounts::company(&w.source)), WAIT);
+    }
+    ui.end();
+
+    if !online && count == 0 && !bad_address {
         ui.begin("Get started");
         ui.y += 6.0 * k;
-        for (n, step) in ["Install Ollama or LM Studio. Both are free.", "Download a small model in it, such as Llama 3.2 3B. It's about 2 GB.", "Leave the app open. This page notices it by itself."].into_iter().enumerate() {
+        let ollama = ai.known.has_ollama();
+        let steps: &[&str] = if ollama { &["Ollama is running. All it needs is a model.", "Gemma 4 is a good first one: it can talk, listen and see."] } else { &["Install Ollama. It's free and runs AI models on your PC.", "Leave it open. This page notices it by itself.", "Then download a model right here with one button."] };
+        for (n, step) in steps.iter().enumerate() {
             let y = ui.y;
             ui.y += 34.0 * k;
             ui.dot(ui.x + 12.0 * k, y + 16.0 * k, 12.0 * k, alpha(ACCENT, 0.18));
             ui.text(&format!("{}", n + 1), &ui.f.center, ui.x, y + 4.0 * k, 24.0 * k, 24.0 * k, ACCENT_HI);
             ui.text(step, &ui.f.body, ui.x + 36.0 * k, y + 6.0 * k, ui.w - 36.0 * k, 22.0 * k, INK);
         }
-        match ui.buttons(&["Get Ollama", "Get LM Studio"], true) {
-            Some(0) => out.open = Some("https://ollama.com/download"),
-            Some(_) => out.open = Some("https://lmstudio.ai/download"),
-            None => {}
+        if ollama { download(ui, ai, out); } else {
+            match ui.buttons(&["Get Ollama", "Get LM Studio"], true) {
+                Some(0) => out.open = Some("https://ollama.com/download"),
+                Some(_) => out.open = Some("https://lmstudio.ai/download"),
+                None => {}
+            }
         }
         ui.end();
     }
     if count > 0 {
         ui.begin("Model");
-        let mut n = 0;
-        for a in &ai.servers {
-            for m in &a.models {
-                n += 1;
-                let y = ui.row(44.0);
-                let (x, w, h) = (ui.x, ui.w, 44.0 * k);
-                let on = picked.as_ref().is_some_and(|p| p.0 == a.name && p.1 == *m);
-                if ui.clicked(x, y, w, h) && s.ai_model != *m {
-                    s.ai_model.clone_from(m);
-                    ui.changed = true;
-                }
-                let over = ui.over(x, y, w, h);
-                let (hot, lit) = (ui.lit("model", n, over), ui.lit("picked", n, on));
-                let (dx, dy) = (x + 9.0 * k, y + h / 2.0);
-                ui.dot(dx, dy, 9.0 * k, mix(mix(RAISED, HOVER, hot), ACCENT, lit));
-                ui.dot(dx, dy, (7.4 - 3.8 * lit) * k, mix(CARD, [1.0; 4], lit));
-                ui.text(&ui.f.short(m, &ui.f.body, w - 240.0 * k), &ui.f.body, x + 30.0 * k, y + 12.0 * k, w - 220.0 * k, 22.0 * k, mix(MUTED, INK, hot.max(lit)));
-                let (note, c) = if ai::runs_online(m) { ("Online, not on your PC", BAD) } else { (a.name.as_str(), FAINT) };
-                let nw = ui.f.measure(note, &ui.f.small, 1e5).0;
-                ui.text(note, &ui.f.small, x + w - nw, y + 14.0 * k, nw + 2.0 * k, 18.0 * k, c);
+        // The picked one is always in view.
+        let place = servers.iter().flat_map(|a| a.models.iter().map(move |m| (&a.name, &m.id))).position(|m| picked.as_ref().is_some_and(|p| p.0 == *m.0 && p.1 == *m.1)).unwrap_or(0);
+        let most = if *all_models { usize::MAX } else { FEW.max(place + 1) };
+        for (n, (a, m)) in servers.iter().flat_map(|a| a.models.iter().map(move |m| (a, m))).enumerate().take(most) {
+            let y = ui.row(44.0);
+            let (x, w, h) = (ui.x, ui.w, 44.0 * k);
+            let on = n == place && picked.is_some();
+            if ui.clicked(x, y, w, h) && !on {
+                if online { s.ai_picks.insert(s.ai_source.clone(), m.id.clone()); } else { s.ai_model.clone_from(&m.id); }
+                ui.changed = true;
             }
+            let over = ui.over(x, y, w, h);
+            let (hot, lit) = (ui.lit("model", n + 1, over), ui.lit("picked", n + 1, on));
+            let (dx, dy) = (x + 9.0 * k, y + h / 2.0);
+            ui.dot(dx, dy, 9.0 * k, mix(mix(RAISED, HOVER, hot), ACCENT, lit));
+            ui.dot(dx, dy, (7.4 - 3.8 * lit) * k, mix(CARD, [1.0; 4], lit));
+            ui.text(&ui.f.short(&m.id, &ui.f.body, w - 260.0 * k), &ui.f.body, x + 30.0 * k, y + 12.0 * k, w - 240.0 * k, 22.0 * k, mix(MUTED, INK, hot.max(lit)));
+            let skills = match (m.hears, m.sees == Some(true)) { (true, true) => "Hears and sees", (true, _) => "Hears", (_, true) => "Sees", _ => "" };
+            let (note, c) = if !online && ai::runs_online(&m.id) { ("Online, not on your PC".to_string(), BAD) } else if online { (skills.to_string(), FAINT) } else if skills.is_empty() { (a.name.clone(), FAINT) } else { (format!("{skills}  \u{2022}  {}", a.name), FAINT) };
+            let nw = ui.f.measure(&note, &ui.f.small, 1e5).0;
+            ui.text(&note, &ui.f.small, x + w - nw, y + 14.0 * k, nw + 2.0 * k, 18.0 * k, c);
         }
+        if count > most && ui.buttons(&[&format!("Show all {count} models")], false).is_some() { *all_models = true; }
         ui.end();
+        senses(ui, s, ai, &w, out);
     }
-    ui.begin("Personality and address");
+    ui.begin("Personality");
     let (x, w) = (ui.x, ui.w);
     let y = ui.row(54.0) + 10.0 * k;
     ui.label("Who they are", y, 34.0);
     if ui.field(x + LABEL * k, y, w - LABEL * k, &mut s.ai_style, "A grumpy pirate who loves snacks", Field::Style, focus, t) { *focus = None; }
-    let y = ui.row(54.0) + 10.0 * k;
-    ui.label("Address", y, 34.0);
-    if ui.field(x + LABEL * k, y, w - LABEL * k, &mut s.ai_address, "Found automatically", Field::Address, focus, t) { *focus = None; }
-    ui.text("Only for other model apps, for example localhost:5000. It has to be on this PC.", &ui.f.small, x + LABEL * k, ui.y - 3.0 * k, w - LABEL * k, 18.0 * k, if bad_address { BAD } else { MUTED });
-    ui.y += 24.0 * k;
+    if !online {
+        let y = ui.row(54.0) + 10.0 * k;
+        ui.label("Address", y, 34.0);
+        if ui.field(x + LABEL * k, y, w - LABEL * k, &mut s.ai_address, "Found automatically", Field::Address, focus, t) { *focus = None; }
+        ui.text("Only for other model apps, for example localhost:5000. It has to be on this PC.", &ui.f.small, x + LABEL * k, ui.y - 3.0 * k, w - LABEL * k, 18.0 * k, if bad_address { BAD } else { MUTED });
+        ui.y += 24.0 * k;
+    }
     ui.end();
     ui.begin("Privacy");
     ui.y += 4.0 * k;
-    ui.para("The model only gets your messages, this buddy's name and the personality above. Chats are forgotten when Deskling closes.");
-    ui.para("The microphone button uses Windows' own voice typing. Microsoft turns your speech into text online, so type instead if you want everything to stay on your PC.");
+    ui.para("The AI only gets what you say, your buddies' names and answers, and the personality above. Chats are forgotten when Deskling closes.");
+    ui.para("The microphone is only on while its button is red, and recordings are never saved. Pictures of your screen are only taken when you ask, and never saved either.");
     ui.end();
+}
+
+/// A status light with a line of text next to it.
+fn light_row(ui: &mut Ui, text: &str, color: Color) {
+    let k = ui.k;
+    let tall = ui.f.measure(text, &ui.f.body, ui.w - 28.0 * k).1;
+    let y = ui.row(26.0 + tall / k);
+    ui.light(ui.x + 8.0 * k, y + 23.0 * k, 16.0 * k, 16.0 * k, alpha(color, 0.55));
+    ui.dot(ui.x + 8.0 * k, y + 23.0 * k, 4.5 * k, color);
+    ui.text(text, &ui.f.body, ui.x + 28.0 * k, y + 13.0 * k, ui.w - 28.0 * k, tall + 4.0 * k, INK);
+}
+
+/// Hearing you and looking at the screen: which model does it, and whether it may.
+fn senses(ui: &mut Ui, s: &mut Settings, ai: &Ai, w: &ai::Wish, out: &mut Out) {
+    ui.begin("Voice and screen");
+    let (ears, eyes) = (ai.known.doer(w, false), ai.known.doer(w, true));
+    match &ears {
+        Some(d) if d.online => {
+            let mut on = w.allows("voice", &d.source);
+            let was = on;
+            ui.toggle("Listen to you", &format!("{} turns your voice into text while the microphone button is on", d.company), &mut on);
+            if on != was { s.allow("voice", &d.source, on); }
+        }
+        Some(d) => light_row(ui, &format!("They can hear you. {} turns your voice into text on this PC.", d.model), GOOD),
+        None => light_row(ui, "They can't hear you yet. That needs a model that can listen, such as Gemma 4.", WAIT),
+    }
+    match &eyes {
+        Some(d) => {
+            let mut on = w.allows("screen", &d.source);
+            let was = on;
+            let reader = if d.online { format!("sent to {}", d.company) } else { format!("read by {} on this PC", d.model) };
+            ui.toggle("May look at your screen", &format!("One picture, only when you ask. It's {reader} and never saved"), &mut on);
+            if on != was { s.allow("screen", &d.source, on); }
+        }
+        None => light_row(ui, "They can't see your screen. That needs a model that can see, such as Gemma 4.", WAIT),
+    }
+    let missing = ears.is_none() || eyes.is_none();
+    if (missing && ai.known.can_hear(w) != Can::Here && ai.known.has_ollama()) || ai.pulling.as_ref().is_some_and(|p| *p != Pull::Done) { download(ui, ai, out); }
+    else if missing && !ai.known.has_ollama() && ui.buttons(&["Get Ollama to run one on your PC"], false).is_some() { out.open = Some("https://ollama.com/download"); }
+    ui.end();
+}
+
+/// The button that downloads Gemma 4, or how far it is.
+fn download(ui: &mut Ui, ai: &Ai, out: &mut Out) {
+    let k = ui.k;
+    match &ai.pulling {
+        Some(Pull::Going { done, total }) => {
+            let part = if *total > 0 { (*done as f64 / *total as f64) as f32 } else { 0.0 };
+            let y = ui.row(48.0);
+            let text = if *total > 0 { format!("Downloading Gemma 4: {:.1} of {:.1} GB", *done as f64 / 1e9, *total as f64 / 1e9) } else { "Starting the download...".into() };
+            ui.text(&text, &ui.f.body, ui.x, y + 8.0 * k, ui.w, 22.0 * k, INK);
+            ui.fill(ui.x, y + 35.0 * k, ui.w, 6.0 * k, 3.0 * k, RAISED);
+            ui.accent(ui.x, y + 35.0 * k, (ui.w * part).max(6.0 * k), 6.0 * k, 3.0 * k, 0.3);
+            if ui.buttons(&["Stop the download"], false).is_some() { out.stop_download = true; }
+        }
+        failed => {
+            if let Some(Pull::Failed(why)) = failed { if !why.is_empty() { ui.note(&format!("The download didn't finish: {}.", why.trim_end_matches('.')), BAD); } }
+            if ui.buttons(&[&format!("Download Gemma 4 ({})", ai::ALL_ROUND_SIZE)], true).is_some() { out.download = true; }
+        }
+    }
 }
 
 /// A small map of your monitors, with your buddies on it. Click one to keep them off it.

@@ -20,8 +20,8 @@ Deskling puts Clawd and up to 199 friends on your screen. They walk on your task
 - **200 buddies at 60 fps**, drawn on the GPU
 - **One small `.exe`** with nothing to install
 - **Deskling Studio** to customize looks, personality, physics and the menu
-- **Talk to them** with a free AI model that runs on your own PC, off by default
-- **Private:** no telemetry, no accounts, and Deskling never contacts the internet itself ([details](PRIVACY.md))
+- **Talk to them** by voice or typing, with a free AI model on your own PC or your own Claude, ChatGPT or Gemini account, off by default
+- **Private:** no telemetry, no sign-up, and nothing goes online unless you connect your own AI account ([details](PRIVACY.md))
 
 ## Install
 
@@ -62,7 +62,7 @@ Open it from the menu, or launch the `.exe` again while it's running.
 | **Look** | Colors, gradients, stripes, spots, hats, glasses, your own imported hat and glasses images, trails, glow |
 | **Personality** | Energy, chattiness, curiosity, sleepiness, playfulness, chaos, presets |
 | **Speech** | Your own lines, lines for specific moments, optional robot voice |
-| **AI chat** | Talk to your buddies, pick the model, describe their personality |
+| **AI chat** | Talk to your buddies, pick the model, connect your own account, describe their personality |
 | **Crew** | Add or remove buddies, name them, show or hide nametags, bring the same crew back after a restart |
 | **World** | Which monitors they can use, size, gravity, speed, bounce, friction, max speed, collisions, climbing, hanging out, naps |
 | **Menu** | Style, theme, accent color, size, opacity, animation speed |
@@ -72,15 +72,25 @@ Open it from the menu, or launch the `.exe` again while it's running.
 
 ## Talk to them
 
-1. Install [Ollama](https://ollama.com/download) or [LM Studio](https://lmstudio.ai/download). Both are free.
-2. Download a small model in it, such as Llama 3.2 3B (about 2 GB).
-3. Turn on **Studio > AI chat**. Deskling finds the app by itself.
+1. Install [Ollama](https://ollama.com/download). It's free and runs AI models on your PC.
+2. Turn on **Studio > AI chat**. Deskling finds Ollama by itself.
+3. Press **Download Gemma 4** (4.6 GB). It can talk, listen and see.
 
-<p align="center"><img src="docs/screenshots/talk.png" width="560" alt="The talk bar, with a text box, a microphone button and four ideas to try"></p>
+Any other chat model in Ollama or [LM Studio](https://lmstudio.ai/download) works for typing. A small one like Llama 3.2 3B (about 2 GB) is lighter.
 
-Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar to whichever corner you like. The microphone button lets you speak instead, using Windows' voice typing: pause, and it sends.
+<p align="center"><img src="docs/screenshots/talk.png" width="560" alt="The talk bar after asking everyone a question, with an answer from each of three buddies"></p>
 
-Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over. That list is fixed, so the model can't open apps, read your screen or change anything on your PC.
+Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar to whichever corner you like.
+
+- **Speak:** press the microphone button or **Ctrl+Alt+Shift+V** and just talk. A short pause sends it, and it keeps listening for your next line.
+- **Pick who:** click the picture on the left to choose one buddy or everyone. Starting with a name works too, like "Pink, come here".
+- **Show them your screen:** press the eye button, or ask "what do you see on my screen?". They ask for permission the first time.
+
+Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over. That list is fixed, so the model can't open apps or change anything on your PC.
+
+### Use your own account
+
+In **Studio > AI chat**, set **AI runs on** to **My own account** and pick Claude, ChatGPT, Gemini, Groq, OpenRouter or **Other** for any service that works like OpenAI's. Copy your API key, then press **Paste key**. What you say then goes to that company, which may charge you for it. A Claude or ChatGPT subscription usually doesn't include an API key.
 
 ## Hotkeys
 

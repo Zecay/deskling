@@ -4,10 +4,14 @@
 
 - Talk to your buddies: they answer in a speech bubble, using a free AI model that runs on your own PC with Ollama or LM Studio. Off by default, in **Studio > AI chat**.
 - A floating talk bar shows who you're talking to, what you asked and their answer, with a few ideas to start from. Drag it to any corner, or the top or bottom centre, and it stays there next time. Open it with **Ctrl+Alt+Shift+T**, or right-click a buddy and choose **Play > Talk**.
-- Speak instead of typing with the microphone button or **Ctrl+Alt+Shift+V**. It uses Windows' own voice typing, and a pause sends your message.
+- Speak instead of typing with the microphone button or **Ctrl+Alt+Shift+V**, and keep talking back and forth. Deskling listens by itself, and Gemma 4 turns your voice into text on your own PC. The talk bar can download it for you.
+- Talk to one buddy or all of them: click the picture in the talk bar to choose, or start with a name, like "Pink, come here" or "Everyone, dance".
+- Let them look at your screen, only when you ask. It's off until you allow it, takes one picture each time and never saves it.
+- Connect your own Claude, ChatGPT, Gemini, Groq or OpenRouter account, or any service that works like OpenAI's. Windows stores your key encrypted.
 - Ask a buddy to dance, do a backflip, draw a heart, start fireworks or come over, and they do it.
 - Describe your buddies' personality in your own words. Each one remembers your conversation until Deskling closes.
 - Choose which monitors your buddies can use: **Studio > World** shows your screens with the buddies moving on them. Click a screen to keep them off it.
+- Buddies no longer block clicks on the taskbar, and they step up onto it when an auto-hidden one slides in.
 - Deskling Studio has a new design: pages grouped in the sidebar, settings in cards, one-click personalities, smooth scrolling and a buddy that acts out each page.
 
 ## 0.11.0 (2026-12-24)

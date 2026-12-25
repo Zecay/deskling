@@ -7,7 +7,8 @@
 - Deskling Studio: looks, personality, physics, menu themes and Unleashed mode
 - Import your own hats and glasses
 - Nametags, a crew that comes back after a restart, and starting with Windows
-- Talking to buddies, by typing or speaking, with a model on your own PC
+- Talking to one buddy or everyone, by typing or speaking, with a model on your own PC or your own account
+- Buddies that look at your screen, only when you ask
 - Choosing which monitors they can use
 
 ## Next: 1.0

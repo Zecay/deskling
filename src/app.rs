@@ -14,8 +14,8 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::ai::{self, Ai, Message, Question, Reply, Trick};
-use crate::bar::{self, Bar, Look, Said};
+use crate::ai::{self, Ai};
+use crate::bar::{self, Bar};
 use crate::brain::{room_gap, Brain, Event, Kind, Mode, Platform, Rng, Room, Tune, HEIGHT};
 use crate::crowd::{Crew, Frame, MAX_BUDDIES, UNLEASHED_BUDDIES};
 use crate::gpu::{Driver, Gpu};
@@ -31,6 +31,9 @@ use crate::studio::{self, Studio};
 use crate::voice::{self, Voice};
 use crate::wear::{self, Loaded, Slot, Wardrobe};
 use crate::win;
+
+#[path = "talk.rs"]
+mod talk;
 
 const STEP: f64 = 1.0 / 60.0;         // the simulation always advances in these steps
 const MAX_STEPS: u32 = 5;
@@ -222,11 +225,7 @@ struct App {
     voice: Option<Voice>,
     ai: Ai,
     bar: Option<Bar>,
-    draft: String,               // what was typed when the talk bar was closed
-    attention: f64,              // until when the buddy being talked to stands still
-    speak_soon: bool,            // start voice typing as soon as the keyboard is free
-    before_bar: HWND,
-    talks: HashMap<u32, Vec<Message>>,
+    talk: talk::Talk,
     save_at: Option<Instant>,
     autostart: bool,             // what Windows' startup list says
     remember_crew: bool,         // off for benches and one-off test runs
@@ -845,195 +844,11 @@ impl App {
                 self.open_studio(studio::CREW);
                 if let Some(st) = &mut self.studio { st.edit_name(id); }
             }
-            Action::Talk => self.open_bar(id),
+            Action::Talk => self.open_bar(id, false),
             Action::Select => self.start_select(),
             Action::HideAll => self.set_user_hidden(true),
             Action::Quit => self.running = false,
             _ => {}
-        }
-    }
-
-    // ---- talking to a buddy -----------------------------------------------------------
-
-    /// Points the talk bar at this buddy. Until AI chat is on, it leads to the page that explains it.
-    fn open_bar(&mut self, id: u32) {
-        if !self.settings.ai { self.open_studio(studio::AI); return; }
-        self.shut_menu(false);
-        self.end_select(false);
-        let Some(i) = self.index_of(id) else { return };
-        let Some(s) = &self.screen else { return };
-        let front = unsafe { GetForegroundWindow() };
-        if front != s.menu && front != s.select && self.bar.as_ref().map_or(true, |b| b.hwnd() != front) { self.before_bar = front; }
-        // Turning to someone else means the first one doesn't need to answer anymore.
-        if let Some(old) = self.bar.as_mut().filter(|b| b.buddy != id).and_then(|b| b.waiting.take().map(|_| b.buddy)) {
-            self.ai.cancel();
-            if let Some(o) = self.index_of(old) { let _ = self.crew.brains[o].act("idle"); }
-        }
-        match &mut self.bar {
-            Some(b) => { if b.buddy != id { b.said = None; } b.buddy = id; }
-            None => {
-                let c = win::cursor();
-                match Bar::new(self.ui, id, self.settings.ai_spot, win::work_area_at(c.0, c.1), &std::mem::take(&mut self.draft)) {
-                    Ok(b) => self.bar = Some(b),
-                    Err(e) => { win::alert(&format!("Could not open the talk bar: {e}")); return; }
-                }
-            }
-        }
-        if let Some(b) = &self.bar {
-            b.focus();
-            // On another monitor you'd miss the answer, so he comes over.
-            let (l, _, r, floor) = b.area();
-            let x = self.crew.brains[i].x;
-            let reachable = self.rooms.iter().any(|a| room_gap(a, ((l + r) / 2) as f64, floor as f64) < 1.0);
-            if reachable && (x < l as f64 || x > r as f64) { let _ = self.crew.brains[i].command("leap", &json!({"x": (l + r) / 2, "y": floor}), &self.crew.world); }
-        }
-        self.attend(id);
-        let s = &self.settings;
-        self.ai.warm_up(&settings::clean_name(&self.crew.brains[i].name), &s.ai_style, &s.ai_address, &s.ai_model);
-    }
-
-    /// This buddy stands still and listens for a while. Everyone else goes back to their own business.
-    fn attend(&mut self, id: u32) {
-        self.attention = self.now + 15.0;
-        for b in &mut self.crew.brains {
-            if b.id != id { b.listening = false; } else if !b.listening { b.listen(); }
-        }
-    }
-
-    fn close_bar(&mut self, give_focus_back: bool) {
-        let Some(b) = self.bar.take() else { return };
-        self.draft = b.text();
-        let ours = unsafe { GetForegroundWindow() } == b.hwnd();
-        self.speak_soon = false;
-        for b in &mut self.crew.brains { b.listening = false; }
-        drop(b);
-        if give_focus_back && ours && !self.before_bar.0.is_null() { unsafe { let _ = SetForegroundWindow(self.before_bar); } }
-    }
-
-    fn send_message(&mut self) {
-        let Some(b) = &mut self.bar else { return };
-        if b.waiting.is_some() { return; }
-        let text = b.text().trim().to_string();
-        if text.is_empty() { return; }
-        b.set_text("");
-        b.waiting = Some(Instant::now());
-        b.said = Some(Said { asked: text.clone(), reply: None });
-        let buddy = b.buddy;
-        let Some(i) = self.index_of(buddy) else { return };
-        self.attend(buddy);
-        let s = &self.settings;
-        let history = self.talks.get(&buddy).cloned().unwrap_or_default();
-        self.ai.ask(Question { buddy, name: settings::clean_name(&self.crew.brains[i].name), style: s.ai_style.clone(), address: s.ai_address.clone(), model: s.ai_model.clone(), history, text });
-        let _ = self.crew.brains[i].act("think");
-    }
-
-    fn bar_step(&mut self) {
-        while let Some((buddy, asked, result)) = self.ai.poll() { self.hear(buddy, asked, result); }
-        let cursor = win::cursor();
-        let Some(b) = &mut self.bar else { return };
-        let id = b.buddy;
-        for input in b.inputs() {
-            let Some(b) = &mut self.bar else { return };
-            match input {
-                bar::Input::Send => self.send_message(),
-                bar::Input::Mic => {
-                    b.voice = !b.voice;
-                    b.focus();
-                    self.speak_soon = true;
-                }
-                bar::Input::Press => b.pick_up(cursor),
-                bar::Input::Release => if let Some(spot) = b.drop_it(win::work_area_at) {
-                    b.focus();
-                    if spot != self.settings.ai_spot {
-                        self.settings.ai_spot = spot;
-                        self.save_at = Some(Instant::now());
-                    }
-                },
-                bar::Input::Changed | bar::Input::Focus(true) => self.attend(id),
-                bar::Input::Focus(false) => {}
-                bar::Input::Idea(i) => {
-                    let draft = b.text();
-                    b.set_text(bar::IDEAS[i]);
-                    b.focus();
-                    self.send_message();
-                    if let Some(b) = self.bar.as_mut().filter(|b| b.text().is_empty()) { b.set_text(&draft); }      // what was half typed is still there
-                }
-                bar::Input::Escape if b.waiting.take().is_some() => {
-                    b.said = None;
-                    self.ai.cancel();
-                    if let Some(i) = self.index_of(id) { let _ = self.crew.brains[i].act("idle"); }
-                }
-                bar::Input::Escape | bar::Input::Close => { self.close_bar(true); return; }
-            }
-        }
-        if self.index_of(id).is_none() {      // he was removed: someone else can listen
-            self.ai.cancel();
-            match self.crew.brains.first().map(|b| b.id) {
-                Some(next) => { if let Some(b) = &mut self.bar { b.waiting = None; b.said = None; b.buddy = next; } self.attend(next); }
-                None => self.close_bar(true),
-            }
-            return;
-        }
-        // Win+H only reaches the text box once it has the keyboard and the shortcut keys are up.
-        if self.speak_soon && !win::modifiers_down() && self.bar.as_ref().is_some_and(|b| b.focused) {
-            self.speak_soon = false;
-            win::voice_typing();
-        }
-        if self.bar.as_ref().is_some_and(Bar::paused) { self.send_message(); }
-        let (now, attention) = (self.now, self.attention);
-        let i = self.index_of(id).unwrap_or(0);
-        let skin = self.settings.skin;
-        let buddy = &mut self.crew.brains[i];
-        let Some(b) = &mut self.bar else { return };
-        if b.waiting.is_some() && buddy.mode == Mode::Idle { let _ = buddy.act("think"); }
-        buddy.listening = b.waiting.is_some() || now < attention;
-        let name = settings::clean_name(&buddy.name);
-        let who = if name.is_empty() { "your buddy" } else { &name };
-        let model = ai::choose(&self.ai.servers, &self.settings.ai_model).map_or("", |m| m.1);
-        let hint = if b.waiting.is_some() { "Thinking... Esc to stop".to_string() }
-            else if b.voice { "Listening. Pause to send".to_string() }
-            else if ai::runs_online(model) { format!("Ask {who} anything. This model runs online") }
-            else { format!("Ask {who} anything") };
-        let c = if skin.custom { sprites::rgb(skin.color) } else { sprites::tint_rgb(&buddy.tint) };
-        b.update(Look { hint, coat: [c[0], c[1], c[2], 1.0], frame: sprites::pose(buddy.mode, buddy.sub, buddy.clock, buddy.looking) }, cursor);
-    }
-
-    /// The model answered: say it, remember it, and do the trick if there was one.
-    fn hear(&mut self, buddy: u32, asked: String, result: Result<Reply, String>) {
-        if let Some(b) = self.bar.as_mut().filter(|b| b.buddy == buddy) {
-            b.waiting = None;
-            if result.is_err() && !b.voice && b.text().is_empty() { b.set_text(&asked); }      // ready to try again
-            b.said = Some(Said { asked: asked.clone(), reply: Some(match &result {
-                Ok(r) => bar::Reply { text: r.text.clone(), trick: r.trick.map(|t| t.label()).unwrap_or_default(), failed: false },
-                Err(problem) => bar::Reply { text: problem.clone(), trick: String::new(), failed: true },
-            }) });
-        }
-        if self.bar.is_some() { self.attend(buddy); }
-        let Some(i) = self.index_of(buddy) else { return };
-        let _ = self.crew.brains[i].act("idle");
-        let reply = match result {
-            Err(problem) => { self.crew.brains[i].answer(&problem); return; }
-            Ok(r) => r,
-        };
-        self.crew.brains[i].answer(&reply.text);
-        let talk = self.talks.entry(buddy).or_default();
-        talk.push(Message { mine: false, text: asked });
-        talk.push(Message { mine: true, text: reply.tagged() });
-        let extra = talk.len().saturating_sub(ai::REMEMBER);
-        talk.drain(..extra);
-        let brains = &self.crew.brains;
-        self.talks.retain(|id, _| brains.iter().any(|b| b.id == *id));
-        match reply.trick {
-            Some(Trick::Draw(kind)) => self.perform(if kind == "heart" { Action::Heart } else { Action::Star }, buddy),
-            Some(t) => {
-                let (cmd, args) = match t {
-                    Trick::Act(a) => ("act", json!({"action": a})),
-                    Trick::Fx(k) => ("fx", json!({"kind": k})),
-                    _ => ("walk", json!({"to": "cursor"})),
-                };
-                let _ = self.crew.brains[i].command(cmd, &args, &self.crew.world);
-            }
-            None => {}
         }
     }
 
@@ -1062,10 +877,16 @@ impl App {
         // The wheel and box select are drawn on the overlay, so it steps back for those too.
         st.keep_on_top(st.focused() && self.wheel.is_none() && self.marquee.is_none());
         // The model list stays fresh while its page is open, so there's no button to press after installing one.
-        if st.page() == studio::AI && self.settings.ai && self.ai.looked.map_or(true, |t| t.elapsed() > LOOK_AGAIN) { self.ai.look(&self.settings.ai_address); }
-        let (address, closed) = (self.settings.ai_address.clone(), self.settings.closed_screens.clone());
+        if st.page() == studio::AI && self.settings.ai && !st.typing_address() { self.ai.get_ready(&self.settings.wish()); }
+        if st.page() == studio::AI && self.settings.ai && self.ai.looked.map_or(true, |t| t.elapsed() > LOOK_AGAIN) { let w = self.settings.wish(); self.ai.look(&w); }
+        let wish = |s: &Settings| (s.ai_source.clone(), s.ai_site.clone(), s.ai_address.clone());
+        let (before, closed) = (wish(&self.settings), self.settings.closed_screens.clone());
         let out = st.frame(&mut self.settings, &self.closet, &mut self.crew.brains, &self.ai, &self.monitors);
-        if self.settings.ai_address != address { self.ai.forget(); }
+        if out.paste_key { self.paste_key(); }
+        if out.remove_key { self.remove_key(); }
+        if out.download { self.ai.download(); }
+        if out.stop_download { self.ai.stop_download(); }
+        if wish(&self.settings) != before { self.source_changed(); }
         if self.settings.closed_screens != closed { self.refresh_rooms(); }
         if !self.settings.ai && (self.bar.is_some() || self.ai.busy()) {
             self.ai.cancel();
@@ -1105,7 +926,7 @@ impl App {
             if let Some(id) = self.crew.brains.first().map(|b| b.id) { self.open_menu(id, (c.0 as f64, c.1 as f64)); }
         }
         if out.talk {
-            if let Some(id) = self.crew.brains.first().map(|b| b.id) { self.open_bar(id); }
+            self.open_talk();
         }
         if out.close {
             self.studio = None;
@@ -1234,17 +1055,8 @@ impl App {
                 }
                 Shell::Hotkey(k @ (7 | 8)) => {
                     self.set_user_hidden(false);
-                    let c = self.last_cursor;
-                    let near = |b: &Brain| (b.x - c.0).hypot(b.y - c.1);
-                    let id = self.crew.brains.iter().min_by(|a, b| near(a).total_cmp(&near(b))).map(|b| b.id);
-                    let talking = self.bar.as_ref().map(|b| (b.buddy, b.focused));
-                    match (talking, id) {
-                        (Some((_, true)), _) if k == 7 => self.close_bar(true),
-                        (Some((who, _)), _) => self.open_bar(who),      // back to the same conversation
-                        (None, Some(id)) => self.open_bar(id),
-                        _ => {}
-                    }
-                    if k == 8 { if let Some(b) = &mut self.bar { b.voice = !b.voice; self.speak_soon = true; } }
+                    if k == 7 && self.bar.as_ref().is_some_and(|b| b.focused) { self.close_bar(true); } else { self.open_talk(); }
+                    if k == 8 && self.bar.is_some() { self.press_mic(); }
                 }
                 Shell::Hotkey(3) => { self.set_user_hidden(false); self.summon(); }
                 Shell::Hotkey(4) => {
@@ -1280,7 +1092,7 @@ impl App {
             let c = (c.0 as f64, c.1 as f64);
             self.menu_step(c);
             if self.marquee.is_some() { self.select_step(c); }
-            self.bar_step();
+            self.talk_step();
             self.mouse(c);
             (c, win::last_input().1)
         } else {
@@ -1323,13 +1135,14 @@ impl App {
     /// Reads one new speech bubble aloud, if the robot voice is on.
     fn speak_bubbles(&mut self, now: f64) {
         if !self.settings.voice || self.screen.is_none() || self.hidden { return; }
-        if self.bar.as_ref().is_some_and(|b| b.voice) { return; }     // the microphone would hear it and answer itself
+        let listening = self.microphone_on();
         let (volume, overlap) = (self.settings.voice_volume, self.settings.voice_overlap);
         let voice = self.voice.get_or_insert_with(Voice::new);
         for b in &mut self.crew.brains {
             if b.bubble_id != b.voiced {
                 b.voiced = b.bubble_id;
-                if now < b.bubble_until { voice.say(&b.bubble_text, volume, overlap, voice::pitch_for(b.id)); }
+                // While the microphone is on, only the ones you're talking to speak, so it isn't muted by small talk.
+                if now < b.bubble_until && (b.listening || !listening) { voice.say(&b.bubble_text, volume, overlap, voice::pitch_for(b.id)); }
             }
         }
     }
@@ -1459,7 +1272,7 @@ pub fn run(opt: Options) -> i32 {
         closet: Wardrobe::default(), closet_tx, closet_rx, scale, ui,
         bounds: (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64), monitors: Vec::new(), rooms: Vec::new(), platforms: Vec::new(), next_id: 0, rng: Rng::new(seed ^ 0xABCD),
         now: 0.0, next_platforms: 0.0, next_keys: 0.0, taskbars: [0; 4], key_presses: 0, last_tick: 0, last_key_cursor: (0, 0), press: None, dragging: false,
-        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, draft: String::new(), attention: 0.0, speak_soon: false, before_bar: HWND::default(), talks: HashMap::new(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
+        pet_rub: 0.0, last_cursor: (0.0, 0.0), hidden: false, user_hidden: false, wheel: None, studio: None, voice: None, ai: Ai::new(), bar: None, talk: talk::Talk::default(), save_at: None, autostart: false, remember_crew: !opt.headless && opt.bench.is_none() && !opt.unleashed && opt.scale.is_none(), marquee: None, before_menu: HWND::default(), paused: 0.0, work_ms: VecDeque::with_capacity(300), gap_ms: VecDeque::with_capacity(300), perf_count: 0,
     };
     app.rooms = vec![app.bounds];
     if app.screen.is_some() { app.monitors = screens::named(); }

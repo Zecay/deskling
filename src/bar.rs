@@ -1,8 +1,8 @@
-//! The talk bar: a floating pill for typing or speaking to a buddy, with their answer right inside it.
+//! The talk bar: a floating pill for typing or speaking to one buddy or all of them, with the answers right inside it.
 //! Drag it and it snaps to the nearest corner or edge.
 //!
 //! It's three windows that move as one. The glow is see-through to the mouse, the plate is everything you can click,
-//! and on top sits a real Windows text box, so pasting, selecting, other keyboards and Windows' voice typing all work.
+//! and on top sits a real Windows text box, so pasting, selecting and other keyboards all work.
 //! They're only redrawn when something changed, so an open bar that's just waiting costs nothing.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -15,9 +15,6 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
-use windows::Win32::Media::Audio::{eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,21 +28,19 @@ pub const DEFAULT_SPOT: u8 = 1;       // top centre
 /// Things to try, shown until you've said something.
 pub const IDEAS: [&str; 4] = ["Do a backflip", "Draw a heart", "Come here", "Tell me a joke"];
 const MAX_ROWS: i32 = 5;
-/// When speaking, a pause this long sends the message.
-const PAUSE: Duration = Duration::from_millis(1700);
 const GLIDE: f32 = 0.2;               // s to a new spot
 const APPEAR: f32 = 0.18;
 const FRAME: Duration = Duration::from_millis(30);
 
 // Sizes before display scaling.
-const WIDTH: f64 = 560.0;
+const WIDTH: f64 = 600.0;
 const MARGIN: f64 = 14.0;             // to the edge of the screen
 const ROW: f64 = 56.0;
 const CORNER: f32 = 26.0;
-const TEXT_X: f64 = 60.0;
+const TEXT_X: f64 = 66.0;
 const TEXT_W: f64 = 362.0;
 const HALO: f64 = 34.0;               // how far the glow reaches
-const TALLEST: f64 = 520.0;
+const TALLEST: f64 = 700.0;
 
 const BACK: u32 = 0x17171E;
 const TEXT: u32 = 0xF5F5FA;
@@ -61,20 +56,36 @@ const EN_CHANGE: usize = 0x300;
 const WM_MOUSELEAVE: u32 = 0x2A3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Input { Send, Escape, Mic, Close, Press, Release, Focus(bool), Changed, Idea(usize) }
+pub enum Input { Send, Escape, Mic, Eye, Close, Press, Release, Focus(bool), Changed, Idea(usize), Who, Person(usize), Button(usize) }
 
-/// What the bar shows about the buddy it's talking to.
+/// What the microphone is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Mic { #[default] Off, On, Talking, Writing, Muted }
+
+/// Someone you can talk to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person { pub name: String, pub coat: Color, pub picked: bool, pub all: bool }
+
+/// What the bar shows about who it's talking to. Several coats means everyone.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Look { pub hint: String, pub coat: Color, pub frame: usize }
+pub struct Look { pub hint: String, pub coats: Vec<Color>, pub frame: usize, pub mic: Mic }
 
-/// The last thing said to them, and what came back.
+/// The last thing said to them, and what came back so far. `more` means someone is still thinking.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said { pub asked: String, pub looked: bool, pub lines: Vec<Line>, pub more: bool }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Said { pub asked: String, pub reply: Option<Reply> }
+pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub failed: bool }
+
+/// Something they need from you first, with buttons to answer it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Reply { pub text: String, pub trick: String, pub failed: bool }
+pub struct Card { pub text: String, pub buttons: Vec<String>, pub progress: Option<f32> }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Zone { #[default] Nothing, Mic, Send, Close, Idea(usize) }
+enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Who, Chip(usize) }
+
+/// How many people fit in the list. The rest are still there under Everyone.
+pub const MOST_PEOPLE: usize = 15;
+const LIT: usize = 5 + MOST_PEOPLE + 1;
 
 enum Raw { Key(Input), Down(i32, i32), Up }
 
@@ -257,17 +268,23 @@ impl Drop for Layer {
     }
 }
 
-/// How loud the microphone is right now, from Windows' own level meter. It can't hear or record anything.
-fn ear() -> Option<IAudioMeterInformation> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        all.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()
-    }
-}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Below { Ideas, Wave, Talk, Who, Card }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Below { Ideas, Wave, Talk }
+/// A button's place on the shelf below the text: left, top, width, height.
+type Chip = (f32, f32, f32, f32);
+
+/// Places buttons this wide next to each other, on as many rows as it takes.
+fn flow(widths: &[f32], left: f32, top: f32, right: f32, height: f32, gap: f32) -> Vec<Chip> {
+    let (mut x, mut y) = (left, top);
+    widths.iter().map(|w| {
+        let w = w.min(right - left);
+        if x > left && x + w > right { x = left; y += height + gap; }
+        let chip = (x, y, w, height);
+        x += w + gap;
+        chip
+    }).collect()
+}
 
 pub struct Bar {
     plate: Layer,                // before the glow, which owns it
@@ -278,12 +295,15 @@ pub struct Bar {
     fonts: Fonts,
     pub buddy: u32,
     pub waiting: Option<Instant>,
-    /// Windows' voice typing was started from here, so a pause sends what was said.
-    pub voice: bool,
+    /// Talking to all of them. `buddy` is then the one closest by.
+    pub all: bool,
     pub focused: bool,
-    pub said: Option<Said>,
+    said: Option<Said>,
+    people: Vec<Person>,         // not empty while you're choosing who to talk to
+    others: usize,               // how many more there are than the list shows
+    card: Option<Card>,
     look: Look,
-    changed: Instant,
+    mic_since: Instant,
     spot: u8,
     area: Area,
     rows: i32,
@@ -297,10 +317,10 @@ pub struct Bar {
     empty: bool,
     room: f32,                   // height of the part below the text, on its way to `wanted`
     heat: f32,                   // how strongly the edge glows
-    lit: [f32; 3 + IDEAS.len()],
-    ear: Option<IAudioMeterInformation>,
+    lit: [f32; LIT],
     levels: VecDeque<f32>,
-    ideas: Vec<(f32, f32)>,      // left edge and width of each idea
+    chips: Vec<Chip>,
+    laid: Option<Below>,         // what the chips were placed for
 }
 
 impl Bar {
@@ -328,12 +348,10 @@ impl Bar {
             let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("DesklingBar"), w!("Talk to a Deskling"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, plate.hwnd, None, module, None)?;
             // From here on, dropping the bar cleans everything up.
             let now = Instant::now();
-            let k = ui as f32;
-            let mut left = 16.0 * k;
-            let ideas = IDEAS.map(|t| { let w = fonts.measure(t, &fonts.note, 1e5).0 + 26.0 * k; let x = left; left += w + 8.0 * k; (x, w) }).to_vec();
-            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, voice: false, focused: false, said: None, look: Look::default(), changed: now, spot, area,
-                                rows: 1, line: 20, at: (0, 0), drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: Default::default(),
-                                ear: None, levels: VecDeque::new(), ideas };
+            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, card: None, look: Look::default(), mic_since: now, spot, area,
+                                rows: 1, line: 20, at: (0, 0), drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: [0.0; LIT],
+                                levels: VecDeque::new(), chips: Vec::new(), laid: None };
+            bar.lay();
             bar.room = bar.wanted();
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32);
@@ -357,7 +375,54 @@ impl Bar {
     }
 
     fn below(&self) -> Below {
-        if self.voice && self.waiting.is_none() { Below::Wave } else if self.said.is_some() { Below::Talk } else { Below::Ideas }
+        match self.look.mic {
+            _ if self.card.is_some() => Below::Card,
+            _ if !self.people.is_empty() => Below::Who,
+            Mic::Talking | Mic::Writing => Below::Wave,
+            Mic::On if self.said.is_none() => Below::Wave,
+            _ if self.said.is_some() => Below::Talk,
+            _ => Below::Ideas,
+        }
+    }
+
+    // What's shown below the text. Each of these redraws the bar only when it really changes something.
+    pub fn say(&mut self, said: Option<Said>) { self.dirty = true; self.laid = None; self.said = said; }
+    pub fn add_line(&mut self, line: Option<Line>, more: bool) {
+        if let Some(s) = &mut self.said { s.lines.extend(line); s.more = more; }
+        self.dirty = true;
+        self.laid = None;
+    }
+    pub fn show_card(&mut self, card: Option<Card>) {
+        if card != self.card { self.card = card; self.people.clear(); self.dirty = true; self.laid = None; }
+    }
+    pub fn has_card(&self) -> bool { self.card.is_some() }
+    pub fn choosing(&self) -> bool { !self.people.is_empty() }
+    /// Opens the list of people, or closes it again when it's empty.
+    pub fn show_people(&mut self, people: Vec<Person>, others: usize) {
+        if people != self.people || others != self.others { self.people = people; self.others = others; self.dirty = true; self.laid = None; }
+    }
+
+    /// Works out where the buttons on the shelf go.
+    fn lay(&mut self) {
+        let k = self.tools.ui as f32;
+        let (left, right) = (16.0 * k, (WIDTH as f32 - 16.0) * k);
+        let wide = |t: &str, extra: f32| self.fonts.measure(t, &self.fonts.note, 1e5).0 + extra * k;
+        let below = self.below();
+        self.chips = match (below, &self.card) {
+            (Below::Ideas, _) => flow(&IDEAS.map(|t| wide(t, 26.0)), left, 10.0 * k, right, 28.0 * k, 8.0 * k),
+            (Below::Who, _) => flow(&self.people.iter().map(|p| wide(&p.name, 46.0)).collect::<Vec<_>>(), left, 36.0 * k, right, 30.0 * k, 7.0 * k),
+            (Below::Card, Some(c)) => {
+                let top = 14.0 * k + self.card_text(c) + if c.progress.is_some() { 20.0 * k } else { 0.0 } + 11.0 * k;
+                flow(&c.buttons.iter().map(|t| wide(t, 34.0)).collect::<Vec<_>>(), 20.0 * k, top, right, 32.0 * k, 9.0 * k)
+            }
+            _ => Vec::new(),
+        };
+        self.laid = Some(below);
+    }
+
+    fn card_text(&self, c: &Card) -> f32 {
+        let k = self.tools.ui as f32;
+        self.fonts.measure(&c.text, &self.fonts.body, (WIDTH as f32 - 40.0) * k).1
     }
 
     fn row(&self) -> i32 { px(ROW) + (self.rows - 1) * self.line }
@@ -366,18 +431,34 @@ impl Bar {
     fn row_top(&self) -> i32 { if self.upward() { self.room.round() as i32 } else { 0 } }
     fn size(&self) -> (i32, i32) { (px(WIDTH), self.row() + self.room.round() as i32) }
 
-    fn talk_height(&self, text: &str) -> f32 {
+    /// Where each answer goes: its left edge, top and height. With several of them, each gets a small picture of who said it.
+    fn lines(&self, said: &Said) -> Vec<(f32, f32, f32)> {
         let k = self.tools.ui as f32;
-        self.fonts.measure(text, &self.fonts.body, (WIDTH as f32 - 40.0) * k).1.min(300.0 * k)
+        let many = self.many(said);
+        let (left, most, gap) = if many { (48.0 * k, 150.0 * k, 9.0 * k) } else { (20.0 * k, 300.0 * k, 0.0) };
+        let mut y = 33.0 * k;
+        said.lines.iter().map(|l| {
+            let h = self.fonts.measure(&l.text, &self.fonts.body, WIDTH as f32 * k - 20.0 * k - left).1.min(most);
+            let at = (left, y, h);
+            y += h + gap;
+            at
+        }).collect()
     }
+    fn many(&self, said: &Said) -> bool { said.lines.len() > 1 || (said.more && !said.lines.is_empty()) }
 
     /// How tall the part below the text should be.
     fn wanted(&self) -> f32 {
         let k = self.tools.ui as f32;
+        let under = |room: f32| self.chips.last().map_or(40.0 * k, |c| c.1 + c.3) + room * k;
         match (self.below(), &self.said) {
             (Below::Ideas, _) => 48.0 * k,
             (Below::Wave, _) => 60.0 * k,
-            (_, Some(Said { reply: Some(r), .. })) => 52.0 * k + self.talk_height(&r.text),
+            (Below::Who, _) => under(if self.others > 0 { 32.0 } else { 14.0 }),
+            (Below::Card, _) => under(14.0),
+            (_, Some(s)) if !s.lines.is_empty() => {
+                let end = self.lines(s).last().map_or(0.0, |l| l.1 + l.2);
+                end + if s.more { 34.0 } else { 19.0 } * k
+            }
             _ => 70.0 * k,
         }.round()
     }
@@ -456,12 +537,13 @@ impl Bar {
         let k = self.tools.ui as f32;
         let (x, y) = (x as f32, y as f32);
         let top = self.row_top() as f32;
-        for (zone, cx, r) in [(Zone::Close, CLOSE_X, 14.0), (Zone::Send, SEND_X, 20.0), (Zone::Mic, MIC_X, 20.0)] {
+        for (zone, cx, r) in [(Zone::Close, CLOSE_X, 14.0), (Zone::Send, SEND_X, 20.0), (Zone::Mic, MIC_X, 20.0), (Zone::Eye, EYE_X, 20.0)] {
             if (x - cx * k).abs() <= r * k && (y - top - 28.0 * k).abs() <= r * k { return zone; }
         }
-        let shelf = self.shelf_top() as f32;
-        if self.below() == Below::Ideas && y >= shelf + 6.0 * k && y <= shelf + 42.0 * k {
-            if let Some(i) = self.ideas.iter().position(|(left, w)| x >= *left && x <= left + w) { return Zone::Idea(i); }
+        if x >= 6.0 * k && x <= 63.0 * k && (y - top - 28.0 * k).abs() <= 22.0 * k { return Zone::Who; }
+        let y = y - self.shelf_top() as f32;
+        if self.laid == Some(self.below()) {
+            if let Some(i) = self.chips.iter().position(|c| x >= c.0 && x <= c.0 + c.2 && y >= c.1 - 3.0 * k && y <= c.1 + c.3 + 3.0 * k) { return Zone::Chip(i); }
         }
         Zone::Nothing
     }
@@ -479,13 +561,15 @@ impl Bar {
                     Zone::Mic => Input::Mic,
                     Zone::Send => if self.waiting.is_some() { Input::Escape } else { Input::Send },
                     Zone::Close => Input::Close,
-                    Zone::Idea(i) => Input::Idea(i),
+                    Zone::Eye => Input::Eye,
+                    Zone::Who => Input::Who,
+                    Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), _ => Input::Idea(i) },
                     Zone::Nothing => Input::Press,
                 },
             };
             match i {
-                Input::Changed => { self.changed = Instant::now(); self.fit(); }
-                Input::Focus(on) => { self.focused = on; if !on { self.voice = false; } }
+                Input::Changed => self.fit(),
+                Input::Focus(on) => self.focused = on,
                 _ => {}
             }
             list.push(i);
@@ -493,8 +577,10 @@ impl Bar {
         list
     }
 
-    /// They were talking and have stopped, so it's time to send.
-    pub fn paused(&self) -> bool { self.voice && self.waiting.is_none() && self.changed.elapsed() > PAUSE && unsafe { GetWindowTextLengthW(self.edit) } > 0 }
+    /// Leaves the bar out of pictures of the screen for a moment, so it doesn't cover what you're asking about.
+    pub fn hide_from_pictures(&self, hide: bool) {
+        for h in [self.glow.hwnd, self.plate.hwnd, self.hwnd] { unsafe { let _ = SetWindowDisplayAffinity(h, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }); } }
+    }
 
     pub fn moved_monitor(&mut self, area: Area) {
         self.area = area;
@@ -523,23 +609,23 @@ impl Bar {
     pub fn area(&self) -> Area { self.area }
 
     /// Called every step: moves it, plays its animations, and redraws only if something is different.
-    pub fn update(&mut self, look: Look, cursor: (i32, i32)) {
+    /// `level` is how loud your voice is right now.
+    pub fn update(&mut self, look: Look, level: f32, cursor: (i32, i32)) {
         if look != self.look {
             let hint = look.hint != self.look.hint;
             if hint { HINT.with(|h| h.borrow_mut().clone_from(&look.hint)); }
+            if look.mic != self.look.mic { self.mic_since = Instant::now(); }
             self.look = look;
             self.dirty = true;
             if hint { unsafe { let _ = InvalidateRect(self.edit, None, true); } }
         }
-        let (listening, thinking) = (self.voice && self.waiting.is_none(), self.waiting.is_some());
-        if listening == self.levels.is_empty() {
-            self.ear = if listening { ear() } else { None };
-            self.levels = if listening { VecDeque::from(vec![0.0; WAVE]) } else { VecDeque::new() };
-        }
+        let (listening, thinking) = (self.listening(), self.waiting.is_some());
+        if listening == self.levels.is_empty() { self.levels = if listening { VecDeque::from(vec![0.0; WAVE]) } else { VecDeque::new() }; }
+        if self.laid != Some(self.below()) { self.lay(); self.dirty = true; }
         let since = self.drawn.elapsed();
         let hot = self.zone(MOUSE.with(Cell::get));
-        let goals: [f32; 3 + IDEAS.len()] = std::array::from_fn(|i| {
-            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, i => hot == Zone::Idea(i - 3) };
+        let goals: [f32; LIT] = std::array::from_fn(|i| {
+            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, 3 => hot == Zone::Eye, 4 => hot == Zone::Who, i => hot == Zone::Chip(i - 5) };
             f32::from(u8::from(mine))
         });
         let heat = if listening || thinking { 1.0 } else { 0.0 };
@@ -566,18 +652,17 @@ impl Bar {
         self.room = ease(self.room, wanted, dt, 20.0);
         self.heat = ease(self.heat, heat, dt, 9.0);
         for (v, goal) in self.lit.iter_mut().zip(goals) { *v = ease(*v, goal, dt, 24.0); }
-        if let Some(e) = &self.ear {
-            if busy {
-                let loud = unsafe { e.GetPeakValue() }.unwrap_or(0.0).clamp(0.0, 1.0).sqrt();
-                self.levels.pop_front();
-                self.levels.push_back(loud);
-            }
+        if listening && busy {
+            self.levels.pop_front();
+            self.levels.push_back(level.clamp(0.0, 1.0));
         }
         self.drawn = Instant::now();
         self.dirty = false;
         self.settle();
         self.paint();
     }
+
+    fn listening(&self) -> bool { matches!(self.look.mic, Mic::On | Mic::Talking | Mic::Writing) && self.waiting.is_none() }
 
     fn shift(&self) {
         let halo = px(HALO);
@@ -602,7 +687,7 @@ impl Bar {
         let at = (self.at.0, self.at.1 + slide);
         let halo = px(HALO);
         let big = (size.0 + 2 * halo, size.1 + 2 * halo);
-        let listening = self.voice && self.waiting.is_none();
+        let listening = self.listening();
         let loud = self.levels.back().copied().unwrap_or(0.0);
         let (w, h) = (size.0 as f32, size.1 as f32);
         // The light travels around the edge.
@@ -652,26 +737,40 @@ impl Bar {
         let k = p.k;
         let top = self.row_top() as f32;
         let mid = top + 28.0 * k;
-        let coat = self.look.coat;
-        let (listening, thinking) = (self.voice && self.waiting.is_none(), self.waiting.is_some());
-        p.shade(9.0 * k, mid - 19.0 * k, 38.0 * k, 38.0 * k, 19.0 * k, mix(RAISED, coat, 0.22), mix(CARD, coat, 0.10));
-        p.edge(9.0 * k, mid - 19.0 * k, 38.0 * k, 38.0 * k, 19.0 * k, EDGE, k);
-        let cell = (2.0 * k).round();
-        p.buddy(self.look.frame, false, (28.0 * k - 8.0 * cell).round(), (mid - 5.0 * cell - k).round(), cell, &Coat::plain(coat));
+        let coats = &self.look.coats;
+        let coat = coats.first().copied().unwrap_or(ACCENT);
+        let (listening, thinking) = (self.listening(), self.waiting.is_some());
+        let [mic, send, close, eye, who] = [self.lit[0], self.lit[1], self.lit[2], self.lit[3], self.lit[4]];
+        let who = if self.choosing() { 1.0 } else { who };
+        p.shade(9.0 * k, mid - 19.0 * k, 38.0 * k, 38.0 * k, 19.0 * k, mix(RAISED, coat, 0.22 + 0.10 * who), mix(CARD, coat, 0.10 + 0.10 * who));
+        p.edge(9.0 * k, mid - 19.0 * k, 38.0 * k, 38.0 * k, 19.0 * k, mix(EDGE, [1.0, 1.0, 1.0, 0.3], who), k);
+        if coats.len() > 1 {
+            let cell = (1.15 * k).round().max(1.0);
+            for (i, (dx, dy)) in [(-8.5, -7.0), (8.5, -7.0), (0.0, 5.0)].into_iter().enumerate() {
+                p.buddy(self.look.frame, i == 1, (28.0 * k + dx * k - 8.0 * cell).round(), (mid + dy * k - 5.0 * cell).round(), cell, &Coat::plain(coats[(i + 1) % coats.len()]));
+            }
+        } else {
+            let cell = (2.0 * k).round();
+            p.buddy(self.look.frame, false, (28.0 * k - 8.0 * cell).round(), (mid - 5.0 * cell - k).round(), cell, &Coat::plain(coat));
+        }
         let state = if listening { LIVE } else if thinking { WAIT } else { GOOD };
         p.dot(42.5 * k, mid + 13.0 * k, 6.0 * k, rgb(BACK));
         p.dot(42.5 * k, mid + 13.0 * k, 4.0 * k, state);
+        p.text(if self.choosing() { icon::UP } else { icon::DOWN }, &p.f.icon_small, 47.0 * k, mid - 9.0 * k, 18.0 * k, 18.0 * k, mix(FAINT, INK, who));
 
-        let [mic, send, close] = [self.lit[0], self.lit[1], self.lit[2]];
+        let loud = self.levels.back().copied().unwrap_or(0.0);
         if listening {
-            let beat = 0.5 + 0.5 * (t * 4.0).sin();
-            p.dot(MIC_X * k, mid, (18.0 + 3.0 * beat) * k, alpha(LIVE, 0.22));
+            let beat = if self.look.mic == Mic::Writing { 0.5 + 0.5 * (t * 6.0).sin() } else { loud * 1.6 };
+            p.dot(MIC_X * k, mid, (17.5 + 6.0 * beat.min(1.0)) * k, alpha(LIVE, 0.25));
             p.dot(MIC_X * k, mid, 17.0 * k, mix(LIVE, [1.0; 4], 0.12 * mic));
         } else {
-            p.dot(MIC_X * k, mid, 18.0 * k, alpha(HOVER, mic));
+            p.dot(MIC_X * k, mid, 18.0 * k, if self.look.mic == Mic::Muted { mix(alpha(LIVE, 0.22), alpha(LIVE, 0.4), mic) } else { alpha(HOVER, mic) });
         }
         let button = |cx: f32, t: &str, font, c: Color| p.text(t, font, cx * k - 18.0 * k, mid - 18.0 * k, 36.0 * k, 36.0 * k, c);
         button(MIC_X, icon::MIC, &p.f.icon, if listening { [1.0; 4] } else { mix(MUTED, INK, mic) });
+        let looking = thinking && self.said.as_ref().is_some_and(|s| s.looked);
+        p.dot(EYE_X * k, mid, 18.0 * k, if looking { alpha(ACCENT, 0.25) } else { alpha(HOVER, eye) });
+        button(EYE_X, icon::EYE, &p.f.icon, if looking { ACCENT_HI } else { mix(MUTED, INK, eye) });
         if thinking {
             p.dot(SEND_X * k, mid, 18.0 * k, mix(RAISED, HOVER, send));
             p.fill(SEND_X * k - 5.0 * k, mid - 5.0 * k, 10.0 * k, 10.0 * k, 2.4 * k, INK);
@@ -688,12 +787,53 @@ impl Bar {
         let k = p.k;
         let w = self.size().0 as f32;
         match self.below() {
-            Below::Ideas => for (i, (x, iw)) in self.ideas.iter().enumerate() {
-                let hot = self.lit[3 + i];
-                p.fill(*x, top + 10.0 * k, *iw, 28.0 * k, 14.0 * k, mix(CARD, HOVER, 0.25 + 0.6 * hot));
-                p.edge(*x, top + 10.0 * k, *iw, 28.0 * k, 14.0 * k, EDGE, k);
-                p.text(IDEAS[i], &p.f.note, *x, top + 10.0 * k, *iw, 27.0 * k, mix(MUTED, INK, hot));
+            Below::Ideas => for (i, c) in self.chips.iter().enumerate().take(IDEAS.len()) {
+                let (y, hot) = (top + c.1, self.lit[5 + i]);
+                p.fill(c.0, y, c.2, c.3, c.3 / 2.0, mix(CARD, HOVER, 0.25 + 0.6 * hot));
+                p.edge(c.0, y, c.2, c.3, c.3 / 2.0, EDGE, k);
+                p.text(IDEAS[i], &p.f.note, c.0, y, c.2, c.3 - k, mix(MUTED, INK, hot));
             },
+            Below::Who => {
+                p.text("Who do you want to talk to?", &p.f.small, 20.0 * k, top + 11.0 * k, w - 40.0 * k, 18.0 * k, FAINT);
+                for (i, (c, who)) in self.chips.iter().zip(&self.people).enumerate() {
+                    let (y, hot) = (top + c.1, self.lit[5 + i]);
+                    let coat = who.coat;
+                    p.fill(c.0, y, c.2, c.3, c.3 / 2.0, mix(mix(CARD, coat, if who.picked { 0.30 } else { 0.08 }), HOVER, 0.55 * hot));
+                    p.edge(c.0, y, c.2, c.3, c.3 / 2.0, if who.picked { alpha(coat, 0.9) } else { EDGE }, if who.picked { 1.4 * k } else { k });
+                    let cell = (1.1 * k).round().max(1.0);
+                    if who.all { p.text(icon::CREW, &p.f.icon_small, c.0 + 9.0 * k, y, 18.0 * k, c.3, mix(coat, [1.0; 4], 0.25)); }
+                    else { p.buddy(0, false, (c.0 + 18.0 * k - 8.0 * cell).round(), (y + c.3 / 2.0 - 5.0 * cell).round(), cell, &Coat::plain(coat)); }
+                    p.text(&who.name, &p.f.note, c.0 + 25.0 * k, y, c.2 - 31.0 * k, c.3 - k, mix(MUTED, INK, hot.max(f32::from(u8::from(who.picked)))));
+                }
+                if self.others > 0 {
+                    let y = self.chips.last().map_or(0.0, |c| c.1 + c.3) + 8.0 * k;
+                    p.text(&format!("And {} more. Right-click a buddy to talk to that one.", self.others), &p.f.small, 20.0 * k, top + y, w - 40.0 * k, 18.0 * k, FAINT);
+                }
+            }
+            Below::Card => {
+                let Some(card) = &self.card else { return };
+                let tall = self.card_text(card);
+                p.text(&card.text, &p.f.body, 20.0 * k, top + 14.0 * k, w - 40.0 * k, tall + 2.0, INK);
+                if let Some(done) = card.progress {
+                    let (y, wide) = (top + 14.0 * k + tall + 12.0 * k, w - 40.0 * k);
+                    p.fill(20.0 * k, y, wide, 6.0 * k, 3.0 * k, RAISED);
+                    p.accent(20.0 * k, y, (wide * done.clamp(0.0, 1.0)).max(6.0 * k), 6.0 * k, 3.0 * k, 0.3);
+                }
+                for (i, (c, name)) in self.chips.iter().zip(&card.buttons).enumerate() {
+                    let (y, hot) = (top + c.1, self.lit[5 + i]);
+                    if i == 0 && card.buttons.len() > 1 { p.accent(c.0, y, c.2, c.3, 9.0 * k, hot); } else {
+                        p.fill(c.0, y, c.2, c.3, 9.0 * k, mix(RAISED, HOVER, hot));
+                        p.edge(c.0, y, c.2, c.3, 9.0 * k, EDGE, k);
+                    }
+                    p.text(name, &p.f.note, c.0, y, c.2, c.3 - k, INK);
+                }
+            }
+            Below::Wave if self.look.mic == Mic::Writing => {
+                let slow = self.mic_since.elapsed().as_secs() >= 4;
+                self.dots(p, w / 2.0 - 82.0 * k, top + 31.0 * k, t);
+                p.text("Got it, one moment", &p.f.note, w / 2.0 - 45.0 * k, top + if slow { 12.0 } else { 20.0 } * k, 160.0 * k, 20.0 * k, MUTED);
+                if slow { p.text("The first time can take a minute", &p.f.small, w / 2.0 - 45.0 * k, top + 31.0 * k, 240.0 * k, 18.0 * k, FAINT); }
+            }
             Below::Wave => {
                 // Your voice, newest in the middle and running out to both sides.
                 let step = 8.0 * k;
@@ -711,7 +851,7 @@ impl Bar {
             }
             Below::Talk => {
                 let Some(said) = &self.said else { return };
-                let trick = said.reply.as_ref().map_or("", |r| r.trick.as_str());
+                let trick = said.lines.iter().map(|l| l.trick.as_str()).find(|t| !t.is_empty()).unwrap_or("");
                 let mut room = w - 40.0 * k;
                 if !trick.is_empty() {
                     let tw = p.f.measure(trick, &p.f.tiny, 1e5).0 + 18.0 * k;
@@ -719,25 +859,44 @@ impl Bar {
                     p.text(trick, &p.f.tiny, w - 20.0 * k - tw, top + 11.0 * k, tw, 19.0 * k, ACCENT_HI);
                     room -= tw + 12.0 * k;
                 }
-                p.text(&p.f.short(&said.asked, &p.f.small, room), &p.f.small, 20.0 * k, top + 12.0 * k, room + 4.0 * k, 18.0 * k, FAINT);
-                match &said.reply {
-                    Some(r) => p.text(&r.text, &p.f.body, 20.0 * k, top + 33.0 * k, w - 40.0 * k, self.talk_height(&r.text) + 2.0, if r.failed { BAD } else { INK }),
-                    None => {
-                        for i in 0..3 {
-                            let up = (t * 6.0 - i as f32 * 0.7).sin().max(0.0);
-                            p.dot((24.0 + 11.0 * i as f32) * k, top + 46.0 * k - up * 4.0 * k, 3.1 * k, mix(FAINT, ACCENT_HI, up));
-                        }
-                        if self.waiting.is_some_and(|w| w.elapsed().as_secs() >= 8) { p.text("Waking the model up. The first time can take a minute.", &p.f.small, 64.0 * k, top + 38.0 * k, w - 84.0 * k, 18.0 * k, MUTED); }
+                let mut left = 20.0 * k;
+                if said.looked {
+                    p.text(icon::EYE, &p.f.icon_small, left - 2.0 * k, top + 12.0 * k, 18.0 * k, 18.0 * k, ACCENT_HI);
+                    left += 22.0 * k;
+                    room -= 22.0 * k;
+                }
+                p.text(&p.f.short(&said.asked, &p.f.small, room), &p.f.small, left, top + 12.0 * k, room + 4.0 * k, 18.0 * k, FAINT);
+                let spots = self.lines(said);
+                for ((x, y, h), l) in spots.iter().zip(&said.lines) {
+                    if self.many(said) {
+                        let cell = (1.1 * k).round().max(1.0);
+                        p.buddy(0, false, (30.0 * k - 8.0 * cell).round(), (top + y + 11.0 * k - 5.0 * cell).round(), cell, &Coat::plain(l.coat));
                     }
+                    p.text(&l.text, &p.f.body, *x, top + y, w - 20.0 * k - x, h + 2.0, if l.failed { BAD } else { INK });
+                }
+                if said.more {
+                    let y = spots.last().map_or(46.0 * k, |l| l.1 + l.2 + 18.0 * k);
+                    self.dots(p, 24.0 * k, top + y, t);
+                    let slow = said.lines.is_empty() && self.waiting.is_some_and(|w| w.elapsed().as_secs() >= 8);
+                    if slow { p.text("Still thinking. The first time can take a minute.", &p.f.small, 64.0 * k, top + 38.0 * k, w - 84.0 * k, 18.0 * k, MUTED); }
                 }
             }
         }
     }
+
+    /// Three dots that hop in turn: someone is busy.
+    fn dots(&self, p: &Pen, x: f32, y: f32, t: f32) {
+        for i in 0..3 {
+            let up = (t * 6.0 - i as f32 * 0.7).sin().max(0.0);
+            p.dot(x + 11.0 * i as f32 * p.k, y - up * 4.0 * p.k, 3.1 * p.k, mix(FAINT, ACCENT_HI, up));
+        }
+    }
 }
 
-const MIC_X: f32 = 448.0;
-const SEND_X: f32 = 490.0;
-const CLOSE_X: f32 = 531.0;
+const EYE_X: f32 = 448.0;
+const MIC_X: f32 = 490.0;
+const SEND_X: f32 = 532.0;
+const CLOSE_X: f32 = 572.0;
 const WAVE: usize = 30;
 
 impl Drop for Bar {
@@ -775,6 +934,14 @@ mod tests {
         }
         assert_eq!(nearest((-4000, 9000), A, S, 12), 3);
         assert_eq!(nearest((1200, 100), A, S, 12), 2);
+    }
+
+    #[test]
+    fn buttons_wrap_onto_the_next_row_and_never_stick_out() {
+        let c = flow(&[100.0, 100.0, 100.0, 900.0, 50.0], 10.0, 5.0, 260.0, 30.0, 8.0);
+        assert_eq!(c.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(10.0, 5.0), (118.0, 5.0), (10.0, 43.0), (10.0, 81.0), (10.0, 119.0)]);
+        assert!(c.iter().all(|c| c.0 + c.2 <= 260.0));
+        assert!(flow(&[], 0.0, 0.0, 100.0, 30.0, 8.0).is_empty());
     }
 
     #[test]

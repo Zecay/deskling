@@ -1,7 +1,7 @@
 //! Clawd's optional robot voice. Windows' built-in speech makes the words, a small effect makes them
 //! metallic, and a mixer plays many at once. Off by default, and nothing leaves the PC.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,13 +137,14 @@ impl Drop for Speakers {
 
 enum Cmd { Play { clip: Clip, rate: f64, gain: f32, alone: bool }, Stop }
 
-fn mixer(rx: Receiver<Cmd>) {
+fn mixer(rx: Receiver<Cmd>, busy: Arc<AtomicBool>) {
     let mut voices: Vec<Playing> = Vec::new();
     let mut speakers: Option<Box<Speakers>> = None;
     let mut quiet_since = Instant::now();
     loop {
         // With nothing to play, this thread simply sleeps until the next line.
         let idle = voices.is_empty() && !speakers.as_ref().is_some_and(|s| s.playing());
+        busy.store(!idle, Ordering::Relaxed);
         let first = if idle && speakers.is_none() {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
@@ -182,7 +183,7 @@ fn mixer(rx: Receiver<Cmd>) {
 
 struct Job { text: String, rate: f64, gain: f32, alone: bool, round: u64 }
 
-pub struct Voice { jobs: Sender<Job>, mix: Sender<Cmd>, cache: Arc<Mutex<HashMap<String, Clip>>>, waiting: Arc<AtomicUsize>, round: Arc<AtomicU64> }
+pub struct Voice { jobs: Sender<Job>, mix: Sender<Cmd>, cache: Arc<Mutex<HashMap<String, Clip>>>, waiting: Arc<AtomicUsize>, round: Arc<AtomicU64>, busy: Arc<AtomicBool> }
 
 impl Voice {
     pub fn new() -> Self {
@@ -191,7 +192,9 @@ impl Voice {
         let cache: Arc<Mutex<HashMap<String, Clip>>> = Arc::default();
         let waiting = Arc::new(AtomicUsize::new(0));
         let round = Arc::new(AtomicU64::new(0));       // goes up on stop, so lines still being prepared are dropped
-        std::thread::spawn(move || mixer(mix_rx));
+        let busy = Arc::new(AtomicBool::new(false));
+        let playing = busy.clone();
+        std::thread::spawn(move || mixer(mix_rx, playing));
         let (to_mix, store, count, current) = (mix_tx.clone(), cache.clone(), waiting.clone(), round.clone());
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -217,7 +220,7 @@ impl Voice {
                 count.fetch_sub(1, Ordering::SeqCst);
             }
         });
-        Voice { jobs, mix: mix_tx, cache, waiting, round }
+        Voice { jobs, mix: mix_tx, cache, waiting, round, busy }
     }
 
     /// `pitch` gives each buddy its own voice. With `overlap` off, lines said over another are skipped.
@@ -234,6 +237,9 @@ impl Voice {
         }
         if self.jobs.send(Job { text: line, rate: pitch, gain, alone, round: self.round.load(Ordering::SeqCst) }).is_err() { self.waiting.fetch_sub(1, Ordering::SeqCst); }
     }
+
+    /// Is a line playing, or about to?
+    pub fn speaking(&self) -> bool { self.busy.load(Ordering::Relaxed) || self.waiting.load(Ordering::SeqCst) > 0 }
 
     /// Silence right now, including anything still being prepared.
     pub fn stop(&self) {

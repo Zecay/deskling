@@ -1,10 +1,11 @@
 //! The user's choices, in %APPDATA%\Deskling\settings.json.
 //! A missing or damaged file just means defaults: settings must never stop the buddy from starting.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::bar;
+use crate::{accounts, ai, bar};
 use crate::brain::{Speech, Tune, LINE_KEYS};
 use crate::crowd::MAX_BUDDIES;
 use crate::menu::{MenuLook, THEMES};
@@ -75,8 +76,16 @@ pub struct Settings {
     pub unleashed: bool,
     pub custom_hat: String,
     pub custom_glasses: String,
-    /// Talking to a model app on this PC.
+    /// Talking to an AI model.
     pub ai: bool,
+    /// Where it runs: empty for this PC, or one of the services in `accounts`.
+    pub ai_source: String,
+    /// Your own service's address, for the "other" source.
+    pub ai_site: String,
+    /// The model picked for each service.
+    pub ai_picks: BTreeMap<String, String>,
+    /// What you allowed, and for whom, such as "screen:pc".
+    pub ai_allowed: Vec<String>,
     pub ai_model: String,
     pub ai_style: String,
     pub ai_address: String,
@@ -89,11 +98,29 @@ impl Default for Settings {
         Settings { nametags: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
-                   ai: false, ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_spot: bar::DEFAULT_SPOT }
+                   ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_spot: bar::DEFAULT_SPOT }
     }
 }
 
 impl Settings {
+    /// Everything the AI needs to know about what you picked.
+    pub fn wish(&self) -> ai::Wish {
+        let online = !self.ai_source.is_empty();
+        ai::Wish {
+            source: self.ai_source.clone(),
+            address: if online { self.ai_site.clone() } else { self.ai_address.clone() },
+            model: if online { self.ai_picks.get(&self.ai_source).cloned().unwrap_or_default() } else { self.ai_model.clone() },
+            allowed: self.ai_allowed.clone(),
+        }
+    }
+
+    /// Allows one thing for one service, or takes it back.
+    pub fn allow(&mut self, what: &str, source: &str, on: bool) {
+        let p = ai::permit(what, source);
+        self.ai_allowed.retain(|a| *a != p);
+        if on { self.ai_allowed.push(p); }
+    }
+
     pub fn limits(&self) -> Limits { if self.unleashed { UNLEASHED } else { NORMAL } }
 
     /// Bring everything back inside the current limits, for when Unleashed mode is turned off.
@@ -136,6 +163,8 @@ pub fn apply_preset(t: &mut Tune, name: &str) {
 pub fn clean_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(MAX_NAME).collect::<String>().trim_end().to_string()
 }
+
+fn tidy(t: &str) -> String { t.chars().filter(|c| !c.is_control()).take(MAX_STYLE).collect::<String>().trim().to_string() }
 
 /// Trimmed, non-empty lines of a sensible length.
 pub fn clean_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -210,9 +239,14 @@ pub fn load(path: &Path) -> Settings {
     if let Some(v) = saved.get("ai") {
         flag(v, "on", &mut out.ai);
         pick(v, "spot", bar::SPOTS, &mut out.ai_spot);
-        for (key, slot) in [("model", &mut out.ai_model), ("style", &mut out.ai_style), ("address", &mut out.ai_address)] {
-            if let Some(t) = v.get(key).and_then(Value::as_str) { *slot = t.chars().filter(|c| !c.is_control()).take(MAX_STYLE).collect::<String>().trim().to_string(); }
+        for (key, slot) in [("model", &mut out.ai_model), ("style", &mut out.ai_style), ("address", &mut out.ai_address), ("site", &mut out.ai_site)] {
+            if let Some(t) = v.get(key).and_then(Value::as_str) { *slot = tidy(t); }
         }
+        if let Some(s) = v.get("source").and_then(Value::as_str).filter(|s| accounts::provider(s).is_some() || *s == accounts::OTHER) { out.ai_source = s.into(); }
+        for (source, m) in v.get("models").and_then(Value::as_object).into_iter().flatten().take(20) {
+            if let Some(m) = m.as_str() { out.ai_picks.insert(tidy(source), tidy(m)); }
+        }
+        out.ai_allowed = v.get("allowed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(tidy).filter(|a| a.contains(':')).take(20).collect();
     }
     pick(&saved, "speech_mode", SPEECH_MODES.len(), &mut out.speech_mode);
     if let Some(v) = saved.get("lines") {
@@ -280,7 +314,8 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
         "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
-        "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "spot": s.ai_spot},
+        "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "spot": s.ai_spot,
+               "source": s.ai_source, "site": s.ai_site.trim(), "models": s.ai_picks, "allowed": s.ai_allowed},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
                  "hat_lift": k.hat_lift, "glasses_size": k.glasses_size, "glasses_lift": k.glasses_lift},
@@ -330,6 +365,12 @@ mod tests {
         s.ai_model = "llama3.2:3b".into();
         s.ai_style = "a grumpy pirate".into();
         s.ai_address = "localhost:1234".into();
+        s.ai_source = "claude".into();
+        s.ai_site = "https://my.server.org/v1".into();
+        s.ai_picks.insert("claude".into(), "claude-haiku-5-5".into());
+        s.allow("screen", "", true);
+        s.allow("voice", "groq", true);
+        s.allow("voice", "groq", false);
         s.crew = vec![Member { name: "Bean".into(), tint: "teal".into(), size: 7.0 }, Member { name: String::new(), tint: "red".into(), size: 3.0 }];
         s.tune.naps = false;
         s.tune.friction = -0.5;

@@ -71,6 +71,9 @@ pub mod icon {
     pub const SHRINK: &str = "\u{E921}";
     pub const MIC: &str = "\u{E720}";
     pub const SEND: &str = "\u{E74A}";
+    pub const EYE: &str = "\u{E890}";
+    pub const DOWN: &str = "\u{E70D}";
+    pub const UP: &str = "\u{E70E}";
     pub const CHECK: &str = "\u{E73E}";
     pub const ADD: &str = "\u{E710}";
     pub const CROSS: &str = "\u{E711}";

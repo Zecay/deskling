@@ -6,16 +6,20 @@
 //!     deskling --bench 10,50,100,200   measure, then exit
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod accounts;
 mod ai;
 mod app;
 mod bar;
 mod brain;
 mod crowd;
+mod ear;
+mod eyes;
 mod gpu;
 mod ipc;
 mod logo;
 mod mcp;
 mod menu;
+mod net;
 mod paint;
 mod props;
 mod scene;
@@ -28,6 +32,7 @@ mod voice;
 mod sprites;
 mod studio;
 mod wear;
+mod who;
 mod win;
 
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
