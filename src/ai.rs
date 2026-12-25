@@ -1073,7 +1073,8 @@ impl Ai {
             }
         }
         // Someone else answers now, so an open window of Claude Code can wait.
-        while let Some(t) = code::typed() {
+        // (There's only one queue, so tests that run side by side leave it to the one in code.rs.)
+        while let Some(t) = if cfg!(test) { None } else { code::typed() } {
             if w.source == code::SOURCE { return Some(Event::Typed(t)); }
             if let code::Typed::Look { back, .. } = t { code::show(back, Err("Their buddies use another AI right now.")); }
         }
