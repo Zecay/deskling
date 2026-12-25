@@ -95,6 +95,9 @@ const LIT: usize = ARROW + 1;
 const GRIP: usize = 5 + MOST_PEOPLE + 1;
 const ARROW: usize = GRIP + 1;
 
+/// A new question can't be answered in its first moment, so the second half of a double click never says yes to it.
+const READ_FIRST: Duration = Duration::from_millis(400);
+
 /// Mouse positions are on the desktop, because the bar moves along with them.
 enum Raw { Key(Input), Down((i32, i32)), Up((i32, i32)) }
 
@@ -349,6 +352,7 @@ pub struct Bar {
     /// More than one monitor, so there's something to choose.
     pub arrow: bool,
     card: Option<Card>,
+    card_since: Instant,
     look: Look,
     mic_since: Instant,
     spot: Place,
@@ -396,7 +400,7 @@ impl Bar {
             let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("DesklingBar"), w!("Talk to a Deskling"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, plate.hwnd, None, module, None)?;
             // From here on, dropping the bar cleans everything up.
             let now = Instant::now();
-            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, views: Vec::new(), arrow: false, card: None, look: Look::default(), mic_since: now, spot, area,
+            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, views: Vec::new(), arrow: false, card: None, card_since: now, look: Look::default(), mic_since: now, spot, area,
                                 rows: 1, line: 20, at: (0, 0), press: None, drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: [0.0; LIT],
                                 levels: VecDeque::new(), chips: Vec::new(), laid: None };
             bar.lay();
@@ -435,7 +439,11 @@ impl Bar {
     }
 
     // What's shown below the text. Each of these redraws the bar only when it really changes something.
-    pub fn say(&mut self, said: Option<Said>) { self.dirty = true; self.laid = None; self.said = said; }
+    pub fn say(&mut self, said: Option<Said>) { self.dirty = true; self.laid = None; self.said = said; self.let_go(); }
+    /// The buttons on the shelf changed, so one that's being pressed doesn't count anymore. You can still drag from there.
+    fn let_go(&mut self) {
+        if let Some((zone @ Zone::Chip(_), _)) = &mut self.press { *zone = Zone::Nothing; }
+    }
     pub fn add_line(&mut self, line: Option<Line>, more: bool) {
         if let Some(s) = &mut self.said { s.lines.extend(line); s.more = more; }
         self.dirty = true;
@@ -446,16 +454,25 @@ impl Bar {
         if let Some(s) = &mut self.said { s.walk = false; }
         self.dirty = true;
         self.laid = None;
+        self.let_go();
     }
     pub fn show_card(&mut self, card: Option<Card>) {
-        if card != self.card { self.card = card; self.people.clear(); self.views.clear(); self.dirty = true; self.laid = None; }
+        if card == self.card { return; }
+        // A download that counts up is still the same card.
+        let same = matches!((&card, &self.card), (Some(a), Some(b)) if a.progress.is_some() && b.progress.is_some() && a.buttons == b.buttons);
+        if !same { self.card_since = Instant::now(); self.let_go(); }
+        self.card = card;
+        self.people.clear();
+        self.views.clear();
+        self.dirty = true;
+        self.laid = None;
     }
     pub fn has_card(&self) -> bool { self.card.is_some() }
     pub fn choosing(&self) -> bool { !self.people.is_empty() }
     pub fn picking(&self) -> bool { !self.views.is_empty() }
     /// Opens the list of screens, or closes it again when it's empty.
     pub fn show_views(&mut self, views: Vec<View>) {
-        if views != self.views { self.views = views; self.people.clear(); self.dirty = true; self.laid = None; }
+        if views != self.views { self.views = views; self.people.clear(); self.dirty = true; self.laid = None; self.let_go(); }
     }
     /// The pointer is on the eye button.
     pub fn on_eye(&self) -> bool { self.drag.is_none() && self.zone(MOUSE.with(Cell::get)) == Zone::Eye }
@@ -472,7 +489,7 @@ impl Bar {
     }
     /// Opens the list of people, or closes it again when it's empty.
     pub fn show_people(&mut self, people: Vec<Person>, others: usize) {
-        if people != self.people || others != self.others { self.views.clear(); self.people = people; self.others = others; self.dirty = true; self.laid = None; }
+        if people != self.people || others != self.others { self.views.clear(); self.people = people; self.others = others; self.dirty = true; self.laid = None; self.let_go(); }
     }
 
     /// Works out where the buttons on the shelf go.
@@ -633,12 +650,18 @@ impl Bar {
     fn shelf_top(&self) -> i32 { if self.upward() { 0 } else { self.row() } }
 
     pub fn inputs(&mut self) -> Vec<Input> {
-        let raw = RAW.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let mut raw = RAW.with(|q| std::mem::take(&mut *q.borrow_mut())).into_iter();
         let mut list = Vec::with_capacity(raw.len());
-        for r in raw {
+        for r in raw.by_ref() {
+            let clicked = matches!(r, Raw::Up(_));
             let i = match r {
                 Raw::Key(i) => i,
-                Raw::Down(p) => { self.press = Some((self.zone((p.0 - self.at.0, p.1 - self.at.1)), p)); continue }
+                Raw::Down(p) => {
+                    let zone = self.zone((p.0 - self.at.0, p.1 - self.at.1));
+                    let early = matches!(zone, Zone::Chip(_)) && self.card.is_some() && self.card_since.elapsed() < READ_FIRST;
+                    self.press = Some((if early { Zone::Nothing } else { zone }, p));
+                    continue
+                }
                 Raw::Up(_) if self.drag.is_some() => Input::Release,
                 Raw::Up(p) => match self.press.take() {
                     Some((zone, from)) if !far(from, p) => match self.button(zone) { Some(i) => i, None => continue },
@@ -651,7 +674,9 @@ impl Bar {
                 _ => {}
             }
             list.push(i);
+            if clicked { break; }       // it may put other buttons there, so the rest waits until they're in place
         }
+        RAW.with(|q| { let mut q = q.borrow_mut(); let newer = std::mem::take(&mut *q); q.extend(raw); q.extend(newer); });
         list
     }
 
@@ -713,7 +738,9 @@ impl Bar {
             let hint = look.hint != self.look.hint;
             if hint { HINT.with(|h| h.borrow_mut().clone_from(&look.hint)); }
             if look.mic != self.look.mic { self.mic_since = Instant::now(); }
+            let was = self.below();
             self.look = look;
+            if self.below() != was { self.let_go(); }
             self.dirty = true;
             if hint { unsafe { let _ = InvalidateRect(self.edit, None, true); } }
         }

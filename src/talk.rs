@@ -195,8 +195,23 @@ impl App {
     fn stop_answer(&mut self) {
         self.ai.cancel();
         self.talk.shot = None;
-        if let Some(b) = &mut self.bar { b.waiting = None; b.hide_from_pictures(false); }
+        let taking = self.talk.glance.is_some();      // Claude Code's own window is getting one too
+        if let Some(b) = &mut self.bar { b.waiting = None; if !taking { b.hide_from_pictures(false); } }
         for b in self.crew.brains.iter_mut().filter(|b| b.listening) { let _ = b.act("idle"); }
+    }
+
+    /// Everyone is hidden or back again.
+    pub(super) fn talk_hidden(&mut self, away: bool) {
+        code::hidden(away);
+        if away { if let Some((_, back, _)) = self.talk.glance.take() { code::show(back, Err("Their buddies were hidden just now, so there's no picture.")); } }
+        self.unmark();
+    }
+
+    /// The monitors changed or everyone left, so nothing on the screen can be pointed at anymore.
+    pub(super) fn unmark(&mut self) {
+        self.talk.aim = None;
+        self.talk.peek = None;
+        self.talk.seen = None;
     }
 
     // ---- asking -------------------------------------------------------------------------
@@ -613,12 +628,12 @@ impl App {
                     self.refuse("Open Claude Code".into(), format!("That didn't work: {}.", why.trim_end_matches('.')));
                 }
             }
-            Notice::GetCode => { win::open_page(code::GET); self.show_card(None); }
+            Notice::GetCode => { win::open_page(code::GET); self.never_mind(); }
             Notice::MayWalk => {
                 self.show_card(None);
                 if let Some(Wanted::Walk(goal)) = self.talk.after.take() { self.begin_walk(goal); }
             }
-            Notice::NeedsOllama => { win::open_page("https://ollama.com/download"); self.show_card(None); }
+            Notice::NeedsOllama => { win::open_page("https://ollama.com/download"); self.never_mind(); }
             Notice::MicBlocked => { win::open_page("ms-settings:privacy-microphone"); self.show_card(None); }
             Notice::NoMic => { win::open_page("ms-settings:sound"); self.show_card(None); }
             Notice::MayHear | Notice::MayLook => {
@@ -877,7 +892,7 @@ impl App {
                 // These leave the keyboard with your app, so its menus stay open.
                 Input::Next => self.walk_on(),
                 Input::Stop => self.stop_walk(),
-                Input::Idea(i) => { b.focus(); self.ask(bar::IDEAS[i].into(), false); }
+                Input::Idea(i) => if let Some(idea) = bar::IDEAS.get(i) { b.focus(); self.ask((*idea).into(), false); },
                 // Esc backs out one step at a time.
                 Input::Escape if b.choosing() => self.show_people(false),
                 Input::Escape if b.picking() => self.show_views(false),

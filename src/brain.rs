@@ -933,7 +933,7 @@ impl Brain {
     /// The physics numbers can be anything the user typed. If they ever break the maths, he starts over mid-screen.
     fn recover(&mut self, w: &World) {
         if [self.x, self.y, self.vx, self.vy, self.angle, self.spin].iter().all(|v| v.is_finite()) { return; }
-        let (l, t, r, _) = w.rooms[0];
+        let (l, t, r, _) = w.room(0.0, 0.0);
         self.x = (l + r) / 2.0;
         self.y = t + HEIGHT * self.unit;
         self.angle = 0.0;

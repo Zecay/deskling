@@ -111,6 +111,10 @@ pub fn load(source: &str, host: &str) -> Option<Key> {
     unsafe {
         CredReadW(PCWSTR(target(source).as_ptr()), CRED_TYPE_GENERIC, 0, &mut found).ok()?;
         let c = &*found;
+        if c.CredentialBlob.is_null() || c.UserName.is_null() {      // not one of ours
+            CredFree(found.cast());
+            return None;
+        }
         let blob = std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize);
         let same = c.UserName.to_string().is_ok_and(|h| h.eq_ignore_ascii_case(host));
         let key = std::str::from_utf8(blob).ok().filter(|_| same).and_then(Key::new);

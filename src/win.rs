@@ -101,11 +101,15 @@ fn is_app_window(hwnd: HWND) -> bool {
     unsafe { GetWindowTextLengthW(hwnd) > 0 && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0 }
 }
 
+/// Windows can change places while we go through them, so walking along them always ends somewhere.
+const MOST_WINDOWS: usize = 5000;
+
 /// Is an app window sitting over this point of `hwnd`? Our own windows don't count.
 pub fn covered_at(hwnd: HWND, x: i32, y: i32) -> bool {
     unsafe {
         let mut above = GetWindow(hwnd, GW_HWNDPREV);
-        while let Ok(w) = above {
+        for _ in 0..MOST_WINDOWS {
+            let Ok(w) = above else { break };
             if w.0.is_null() { break; }
             let clear = (GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) != 0;
             if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && !clear && !cloaked(w) && !class_name(w).starts_with("Deskling") {
@@ -126,7 +130,8 @@ pub fn shell_at(x: i32, y: i32) -> bool {
         GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
         if shell == 0 { return false; }
         let mut next = GetTopWindow(None);
-        while let Ok(w) = next {
+        for _ in 0..MOST_WINDOWS {
+            let Ok(w) = next else { break };
             if w.0.is_null() { break; }
             next = GetWindow(w, GW_HWNDNEXT);
             let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
@@ -195,7 +200,8 @@ fn center_in(r: &RECT, area: &RECT) -> bool {
 fn front_to_back(mut f: impl FnMut(HWND, &RECT) -> bool) {
     unsafe {
         let mut next = GetTopWindow(None);
-        while let Ok(w) = next {
+        for _ in 0..MOST_WINDOWS {
+            let Ok(w) = next else { break };
             if w.0.is_null() { break; }
             next = GetWindow(w, GW_HWNDNEXT);
             if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || class_name(w).starts_with("Deskling") || cloaked(w) { continue; }

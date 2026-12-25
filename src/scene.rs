@@ -715,9 +715,11 @@ impl Scene {
         self.tags.clear();
         let clear = self.hat_height();
         let (ox, oy) = (self.vx, self.vy);
+        let mut held = None;
         for b in brains {
             let Some(v) = self.views.get(&b.id) else { continue };
             if v.blast.is_some() { continue; }
+            if b.mode == Mode::Held { held = Some(self.instances.len()); }
             let jump = (v.cur.0 - v.last.0).abs() + (v.cur.1 - v.last.1).abs();
             let (x, y) = if b.mode == Mode::Held || jump > 200.0 * b.unit { (b.x, b.y) } else { (lerp(v.last.0, v.cur.0, alpha), lerp(v.last.1, v.cur.1, alpha)) };
             let u = b.unit;
@@ -752,11 +754,9 @@ impl Scene {
             }
         }
         // A held buddy draws above the crowd.
-        if let Some(i) = brains.iter().position(|b| b.mode == Mode::Held) {
-            if i < self.instances.len() {
-                let last = self.instances.len() - 1;
-                self.instances.swap(i, last);
-            }
+        if let Some(i) = held {
+            let last = self.instances.len() - 1;
+            self.instances.swap(i, last);
         }
         let busy = !props.items.is_empty() || brains.iter().any(|b| b.mode == Mode::Pen) || !self.is_still();
         if wheel.is_none() && marquee.is_none() && !busy && !self.lively { return Ok(false); }
@@ -800,13 +800,9 @@ impl Scene {
         for p in &props.items { self.draw_prop(gpu, p, now)?; }
         for p in &self.particles { draw_particle(gpu, p, self.ui); }
         for r in &self.rings { gpu.ring(r.x, r.y, r.r, r.r * 0.6, r.width, r.color); }
-        for v in self.views.values() {
-            if let Some(blast) = &v.blast {
-                for (b, bit) in brains.iter().filter(|b| self.views.get(&b.id).is_some_and(|o| std::ptr::eq(o, v))).flat_map(|b| blast.bits.iter().map(move |bit| (b, bit))) {
-                    let u = b.unit as f32;
-                    gpu.rect(bit.x, bit.y, u, u, bit.color);
-                }
-            }
+        for b in brains {
+            let Some(blast) = self.views.get(&b.id).and_then(|v| v.blast.as_ref()) else { continue };
+            for bit in &blast.bits { gpu.rect(bit.x, bit.y, b.unit as f32, b.unit as f32, bit.color); }
         }
         gpu.end()?;
         gpu.draw_sprites(&self.instances, if self.skin.glow { self.skin.glow_power as f32 } else { 0.0 })?;

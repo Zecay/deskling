@@ -16,6 +16,7 @@
 - Describe your buddies' personality in your own words. Each one remembers your conversation until Deskling closes.
 - Choose which monitors your buddies can use: **Studio > World** shows your screens with the buddies moving on them. Click a screen to keep them off it, along with their bubbles, rockets and other effects, even when there are thousands.
 - Fixed buddies flickering while they jump, fly or run across the screen.
+- A buddy you're holding stays in front of the others, also while someone explodes.
 - Buddies no longer block clicks on the taskbar, and they step up onto it when an auto-hidden one slides in.
 - Deskling Studio has a new design: pages grouped in the sidebar, settings in cards, one-click personalities, smooth scrolling and a buddy that acts out each page.
 

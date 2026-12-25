@@ -32,12 +32,15 @@ const RULES: &str = "buddy.md";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const ANSWER_FOR: Duration = Duration::from_secs(90);
 const TRY_AGAIN: Duration = Duration::from_secs(2);
+/// How long the small copy waits for Deskling to do what Claude asked.
+const ANSWER_IN: Duration = Duration::from_secs(10);
 const MOST_TYPED: usize = 8;
 const MAX_LINE: u64 = 256 * 1024;
 
 // ---- the app's side -------------------------------------------------------------------------
 
-struct Open { tell: Sender<String>, picture: Option<Arc<Vec<u8>>> }
+/// A question, and the window it went to.
+struct Open { tell: Sender<String>, picture: Option<Arc<Vec<u8>>>, line: u64 }
 
 /// Something Claude does because of what you typed in its own window, so there's no question of ours that it belongs to.
 #[derive(Debug, PartialEq)]
@@ -50,13 +53,17 @@ pub struct Back { line: u64, call: u64 }
 struct Hub {
     /// Only a program that can read your settings folder knows this, so nobody else can listen in.
     key: String,
-    line: Option<(u64, Sender<String>)>,
+    /// Every window that's connected. The last one is the newest, and questions go there.
+    lines: Vec<(u64, Sender<String>)>,
     next: u64,
     asked: HashMap<String, Open>,
     typed: VecDeque<Typed>,
 }
 
 static HUB: Mutex<Option<Hub>> = Mutex::new(None);
+/// All the buddies are hidden, so nobody can do anything about what's typed in Claude Code's window.
+static AWAY: AtomicBool = AtomicBool::new(false);
+const NOBODY: &str = "Their buddies are hidden right now, because they hid them or because an app fills the whole screen. Tell them to leave full screen, or to click Deskling's icon next to the clock.";
 
 fn hub<T>(f: impl FnOnce(&mut Option<Hub>) -> T) -> T { f(&mut HUB.lock().unwrap_or_else(|e| e.into_inner())) }
 
@@ -78,15 +85,21 @@ pub fn prepare() {
         let key = if std::fs::write(&file, &key).is_ok() { key } else { String::new() };
         // Numbers never repeat, also when Deskling restarts while Claude Code stays open.
         let next = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 1_000_000 * 10);
-        *h = Some(Hub { key, line: None, next, asked: HashMap::new(), typed: VecDeque::new() });
+        *h = Some(Hub { key, lines: Vec::new(), next, asked: HashMap::new(), typed: VecDeque::new() });
     });
 }
 
-/// The number of the window that's connected now. Another window has another number.
-pub fn line() -> Option<u64> { hub(|h| h.as_ref()?.line.as_ref().map(|l| l.0)) }
+/// The number of the window that questions go to. Another window has another number.
+pub fn line() -> Option<u64> { hub(|h| h.as_ref()?.lines.last().map(|l| l.0)) }
 
 /// The next thing that came from Claude Code's own window.
 pub fn typed() -> Option<Typed> { hub(|h| h.as_mut()?.typed.pop_front()) }
+
+/// While the buddies are hidden, whatever is typed there is turned down right away instead of done much later.
+pub fn hidden(away: bool) {
+    AWAY.store(away, Ordering::Relaxed);
+    if away { while let Some(t) = typed() { if let Typed::Look { back, .. } = t { show(back, Err(NOBODY)); } } }
+}
 
 /// Hands over the picture it asked for, or says why there is none.
 pub fn show(back: Back, picture: Result<(&str, &[u8]), &str>) {
@@ -95,7 +108,7 @@ pub fn show(back: Back, picture: Result<(&str, &[u8]), &str>) {
         Err(why) => json!({"ok": false, "msg": why}),
     };
     reply["reply"] = json!(back.call);
-    hub(|h| if let Some(l) = h.as_ref().and_then(|h| h.line.as_ref()).filter(|l| l.0 == back.line) { let _ = l.1.send(reply.to_string()); });
+    hub(|h| if let Some(l) = h.as_ref().and_then(|h| h.lines.iter().find(|l| l.0 == back.line)) { let _ = l.1.send(reply.to_string()); });
 }
 
 /// What's said to a buddy, on its way to Claude Code.
@@ -114,8 +127,9 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
         let mut meta = json!({"question": id, "buddy": plain(s.buddy)});
         if !s.style.trim().is_empty() { meta["personality"] = json!(plain(s.style)); }
         if s.picture.is_some() { meta["picture"] = json!("yes"); }
-        h.line.as_ref()?.1.send(json!({"ask": {"content": s.text, "meta": meta}}).to_string()).ok()?;
-        h.asked.insert(id.clone(), Open { tell, picture: s.picture.clone() });
+        let (line, window) = h.lines.last()?;
+        window.send(json!({"ask": {"content": s.text, "meta": meta}}).to_string()).ok()?;
+        h.asked.insert(id.clone(), Open { tell, picture: s.picture.clone(), line: *line });
         Some(id)
     }).ok_or(Trouble::Unreachable)?;
     let began = Instant::now();
@@ -133,9 +147,9 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
 }
 
 /// What Claude does with one of its two tools. None means the answer follows later, through `show`.
-fn called(h: &mut Hub, mine: u64, call: &Value) -> Option<Value> {
+fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
     let id = call["question"].as_str().map(|q| q.trim().to_string()).unwrap_or_else(|| call["question"].to_string());
-    if !id.starts_with(|c: char| c.is_ascii_digit()) { return typed_there(h, mine, call); }
+    if !id.starts_with(|c: char| c.is_ascii_digit()) { return if away { Some(json!({"ok": false, "msg": NOBODY})) } else { typed_there(h, mine, call) }; }
     let late = json!({"ok": false, "msg": "They're no longer waiting for that question. If they typed this right in this window, call the tool again without a question number."});
     let Some(open) = h.asked.get(&id) else { return Some(late) };
     Some(match call["what"].as_str() {
@@ -176,8 +190,7 @@ pub fn serve(args: &Value, mut reader: BufReader<TcpStream>, mut writer: TcpStre
     let mine = hub(|h| {
         let h = h.as_mut().filter(|h| !h.key.is_empty() && args["key"].as_str() == Some(h.key.as_str()))?;
         h.next += 1;
-        // The newest window wins. Dropping the old line ends the other one.
-        h.line = Some((h.next, tell.clone()));
+        h.lines.push((h.next, tell.clone()));
         Some(h.next)
     });
     let Some(mine) = mine else { return writer.write_all(b"{\"ok\":false}\n") };
@@ -193,17 +206,17 @@ pub fn serve(args: &Value, mut reader: BufReader<TcpStream>, mut writer: TcpStre
         if !matches!(reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line), Ok(n) if n > 0) { break; }
         let Ok(call) = serde_json::from_slice::<Value>(&line) else { break };
         let still = hub(|h| {
-            let Some(h) = h.as_mut().filter(|h| h.line.as_ref().is_some_and(|l| l.0 == mine)) else { return false };
-            let Some(mut reply) = called(h, mine, &call) else { return true };
+            let Some(h) = h.as_mut() else { return false };
+            let Some(mut reply) = called(h, mine, &call, AWAY.load(Ordering::Relaxed)) else { return true };
             reply["reply"] = call["call"].clone();
             tell.send(reply.to_string()).is_ok()
         });
         if !still { break; }
     }
-    hub(|h| if let Some(h) = h.as_mut().filter(|h| h.line.as_ref().is_some_and(|l| l.0 == mine)) {
-        h.line = None;
-        h.typed.clear();
-        h.asked.clear();        // whoever is waiting hears about it right away
+    hub(|h| if let Some(h) = h.as_mut() {
+        h.lines.retain(|l| l.0 != mine);
+        h.typed.retain(|t| !matches!(t, Typed::Look { back, .. } if back.line == mine));
+        h.asked.retain(|_, q| q.line != mine);        // whoever is waiting hears about it right away
     });
     Ok(())
 }
@@ -305,12 +318,17 @@ impl Link {
         Ok(())
     }
 
-    fn call(&self, number: u64, what: &str, args: &Value) -> Option<Value> {
+    fn call(&self, number: u64, what: &str, args: &Value) -> Result<Value, &'static str> {
+        const SHUT: &str = "Deskling isn't open right now.";
         let (tell, done) = channel();
-        self.waiting.lock().ok()?.insert(number, tell);
+        if let Ok(mut w) = self.waiting.lock() { w.insert(number, tell); }
         let message = json!({"call": number, "what": what, "question": args["question"], "text": args["text"], "asked": args["asked"]});
-        self.line.lock().ok()?.as_mut()?.write_all(format!("{message}\n").as_bytes()).ok()?;
-        done.recv_timeout(Duration::from_secs(10)).ok()
+        let sent = self.line.lock().ok().and_then(|mut l| l.as_mut()?.write_all(format!("{message}\n").as_bytes()).ok()).is_some();
+        let answer = if !sent { Err(SHUT) } else {
+            done.recv_timeout(ANSWER_IN).map_err(|e| if e == RecvTimeoutError::Timeout { "Deskling is busy and didn't answer. Try again in a moment." } else { SHUT })
+        };
+        if let Ok(mut w) = self.waiting.lock() { w.remove(&number); }
+        answer
     }
 }
 
@@ -353,7 +371,7 @@ pub fn main(port: u16) {
             "tools/call" => {
                 number += 1;
                 let what = msg["params"]["name"].as_str().unwrap_or("");
-                let r = link.call(number, what, &msg["params"]["arguments"]).unwrap_or_else(|| json!({"ok": false, "msg": "Deskling isn't open right now."}));
+                let r = link.call(number, what, &msg["params"]["arguments"]).unwrap_or_else(|why| json!({"ok": false, "msg": why}));
                 let mut content = vec![json!({"type": "text", "text": r["msg"]})];
                 if let Some(p) = r["picture"].as_str() { content.push(json!({"type": "image", "data": p, "mimeType": "image/jpeg"})); }
                 json!({"content": content, "isError": r["ok"] != true})
@@ -372,7 +390,7 @@ mod tests {
     /// One test for the whole line, because there's only one hub.
     #[test]
     fn questions_go_out_and_answers_come_back_only_with_the_right_key() {
-        hub(|h| *h = Some(Hub { key: "right".into(), line: None, next: 0, asked: HashMap::new(), typed: VecDeque::new() }));
+        hub(|h| *h = Some(Hub { key: "right".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() }));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let dial = |key: &str| {
@@ -430,6 +448,39 @@ mod tests {
         while connected() && began.elapsed().as_secs() < 5 { std::thread::sleep(Duration::from_millis(20)); }
         assert!(!connected());
         assert_eq!(ask(&said(false), &go), Err(Trouble::Unreachable));
+
+        // Two windows are open: the newest one is asked, but what's typed in the other one still works.
+        let ((mut c1, mut r1, _), first) = (dial("right"), line());
+        let ((c2, mut r2, _), second) = (dial("right"), line());
+        assert!(first.is_some() && second > first);
+        let asking = std::thread::spawn(|| ask(&Said { text: "both?", buddy: "Bean", style: "", picture: None }, &AtomicBool::new(false)));
+        let read = |r: &mut BufReader<TcpStream>| { let mut t = String::new(); r.read_line(&mut t).unwrap(); serde_json::from_str::<Value>(&t).unwrap() };
+        let id = read(&mut r2)["ask"]["meta"]["question"].as_str().unwrap().to_string();
+        c1.write_all(b"{\"call\":1,\"what\":\"answer\",\"asked\":\"hi\",\"text\":\"From the old one\"}\n").unwrap();
+        assert_eq!(read(&mut r1)["ok"], true);
+        assert_eq!(typed(), Some(Typed::Say { asked: "hi".into(), text: "From the old one".into() }));
+        c1.write_all(b"{\"call\":2,\"what\":\"look\",\"asked\":\"look\"}\n").unwrap();
+        let mut look = None;
+        while look.is_none() { look = typed(); }
+        let Some(Typed::Look { back, .. }) = look else { panic!("{look:?}") };
+        show(back, Err("not now"));
+        assert_eq!(read(&mut r1)["msg"], "not now");
+        // Closing the newest one ends its question, and the other window takes over.
+        let _ = c2.shutdown(std::net::Shutdown::Both);
+        assert_eq!(asking.join().unwrap(), Err(Trouble::Unreachable), "question {id} was for the window that closed");
+        assert_eq!(line(), first);
+        let _ = c1.shutdown(std::net::Shutdown::Both);
+    }
+
+    #[test]
+    fn nothing_typed_there_is_kept_while_the_buddies_are_hidden() {
+        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() };
+        for call in [json!({"call": 1, "what": "look", "asked": "look at my screen"}), json!({"call": 2, "what": "answer", "asked": "dance", "text": "[dance] Yes!"})] {
+            let r = called(&mut h, 1, &call, true).expect("an answer right away");
+            assert_eq!((r["ok"].as_bool(), r["msg"].as_str()), (Some(false), Some(NOBODY)));
+        }
+        assert!(h.typed.is_empty());
+        assert!(called(&mut h, 1, &json!({"call": 3, "what": "look", "asked": "look"}), false).is_none() && h.typed.len() == 1);
     }
 
     #[test]

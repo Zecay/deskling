@@ -1170,6 +1170,7 @@ impl App {
             self.end_select(false);
             if let Some(v) = &self.voice { v.stop(); }
         }
+        self.talk_hidden(hide);
         self.hidden = hide;
         if let Some(s) = &mut self.screen {
             unsafe {
@@ -1190,6 +1191,7 @@ impl App {
         self.monitors = screens::named();
         self.close_menu();
         self.end_select(true);
+        self.unmark();
         if let Some(b) = &mut self.bar {
             let c = win::cursor();
             b.moved_monitor(win::work_area_at(c.0, c.1));
