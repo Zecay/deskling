@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::{accounts, ai, bar};
+use crate::{accounts, ai, bar, code};
 use crate::brain::{Speech, Tune, LINE_KEYS};
 use crate::crowd::MAX_BUDDIES;
 use crate::menu::{MenuLook, THEMES};
@@ -91,6 +91,8 @@ pub struct Settings {
     pub ai_address: String,
     /// Which corner or edge the talk bar sits at.
     pub ai_place: bar::Place,
+    /// Monitors they may or may not look at, where you said so yourself.
+    pub ai_screens: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -98,7 +100,7 @@ impl Default for Settings {
         Settings { nametags: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
-                   ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_place: bar::Place::default() }
+                   ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_place: bar::Place::default(), ai_screens: BTreeMap::new() }
     }
 }
 
@@ -119,6 +121,17 @@ impl Settings {
         let p = ai::permit(what, source);
         self.ai_allowed.retain(|a| *a != p);
         if on { self.ai_allowed.push(p); }
+    }
+
+    /// Whether they may look at this monitor. One they're kept off is private, until you say otherwise.
+    pub fn may_see(&self, screen: &str) -> bool { self.ai_screens.get(screen).copied().unwrap_or(!self.closed_screens.iter().any(|c| c == screen)) }
+
+    /// Keeps them off a monitor. That also stops them from looking at it.
+    pub fn close_screen(&mut self, screen: &str) {
+        self.closed_screens.push(screen.into());
+        let extra = self.closed_screens.len().saturating_sub(MAX_CLOSED);
+        self.closed_screens.drain(..extra);
+        self.ai_screens.remove(screen);
     }
 
     pub fn limits(&self) -> Limits { if self.unleashed { UNLEASHED } else { NORMAL } }
@@ -244,9 +257,12 @@ pub fn load(path: &Path) -> Settings {
         for (key, slot) in [("model", &mut out.ai_model), ("style", &mut out.ai_style), ("address", &mut out.ai_address), ("site", &mut out.ai_site)] {
             if let Some(t) = v.get(key).and_then(Value::as_str) { *slot = tidy(t); }
         }
-        if let Some(s) = v.get("source").and_then(Value::as_str).filter(|s| accounts::provider(s).is_some() || *s == accounts::OTHER) { out.ai_source = s.into(); }
+        if let Some(s) = v.get("source").and_then(Value::as_str).filter(|s| accounts::provider(s).is_some() || *s == accounts::OTHER || *s == code::SOURCE) { out.ai_source = s.into(); }
         for (source, m) in v.get("models").and_then(Value::as_object).into_iter().flatten().take(20) {
             if let Some(m) = m.as_str() { out.ai_picks.insert(tidy(source), tidy(m)); }
+        }
+        for (screen, on) in v.get("screens").and_then(Value::as_object).into_iter().flatten().filter(|(s, _)| s.len() <= 300).take(MAX_CLOSED) {
+            if let Some(on) = on.as_bool() { out.ai_screens.insert(screen.clone(), on); }
         }
         out.ai_allowed = v.get("allowed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(tidy).filter(|a| a.contains(':')).take(20).collect();
     }
@@ -317,7 +333,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
         "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
         "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "place": [s.ai_place.x, s.ai_place.y],
-               "source": s.ai_source, "site": s.ai_site.trim(), "models": s.ai_picks, "allowed": s.ai_allowed},
+               "source": s.ai_source, "site": s.ai_site.trim(), "models": s.ai_picks, "allowed": s.ai_allowed, "screens": s.ai_screens},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
                  "hat_lift": k.hat_lift, "glasses_size": k.glasses_size, "glasses_lift": k.glasses_lift},
@@ -373,6 +389,7 @@ mod tests {
         s.allow("screen", "", true);
         s.allow("voice", "groq", true);
         s.allow("voice", "groq", false);
+        s.ai_screens.insert(r"\\?\DISPLAY#ABC1234#5&1&0&UID1".into(), true);
         s.crew = vec![Member { name: "Bean".into(), tint: "teal".into(), size: 7.0 }, Member { name: String::new(), tint: "red".into(), size: 3.0 }];
         s.tune.naps = false;
         s.tune.friction = -0.5;
@@ -389,6 +406,20 @@ mod tests {
         s.menu.accent = 0x00FF00;
         assert!(save(&p, &s));
         assert_eq!(load(&p), s);
+    }
+
+    #[test]
+    fn a_monitor_they_are_kept_off_is_private_until_you_say_otherwise() {
+        let mut s = Settings::default();
+        assert!(s.may_see("a") && s.may_see("b"));
+        s.close_screen("b");
+        assert!(s.may_see("a") && !s.may_see("b"));
+        s.ai_screens.insert("b".into(), true);
+        s.ai_screens.insert("a".into(), false);
+        assert!(!s.may_see("a") && s.may_see("b"));
+        s.closed_screens.clear();
+        s.close_screen("b");
+        assert!(!s.may_see("b"), "closing it again makes it private again");
     }
 
     #[test]

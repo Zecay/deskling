@@ -72,6 +72,8 @@ pub mod icon {
     pub const MIC: &str = "\u{E720}";
     pub const SEND: &str = "\u{E74A}";
     pub const EYE: &str = "\u{E890}";
+    pub const POINT: &str = "\u{E74B}";
+    pub const SCREEN: &str = "\u{E7F4}";
     pub const DOWN: &str = "\u{E70D}";
     pub const UP: &str = "\u{E70E}";
     pub const CHECK: &str = "\u{E73E}";

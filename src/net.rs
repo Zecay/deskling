@@ -119,15 +119,16 @@ impl Site {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Place { Here(Endpoint), Away(Site) }
+pub enum Place { Here(Endpoint), Away(Site), /** Your own Claude Code, see `code`. */ Code }
 
 impl Place {
-    pub fn online(&self) -> bool { matches!(self, Place::Away(_)) }
+    pub fn online(&self) -> bool { !matches!(self, Place::Here(_)) }
 
     pub fn send(&self, path: &str, body: Body, key: Option<&Key>, limit: Duration, stop: &AtomicBool) -> Result<Response, Trouble> {
         match self {
             Place::Here(at) => here(at, &at.base, path, body, limit, stop),
             Place::Away(site) => away(site, path, body, key, limit, stop),
+            Place::Code => Err(Trouble::Unreachable),       // it isn't spoken to like this
         }
     }
 }

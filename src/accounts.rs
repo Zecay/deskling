@@ -6,6 +6,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Security::Credentials::*;
 
+use crate::code;
 use crate::net::{Dialect, Site};
 
 pub struct Provider {
@@ -39,8 +40,8 @@ pub const OTHER: &str = "other";
 
 pub fn provider(id: &str) -> Option<&'static Provider> { PROVIDERS.iter().find(|p| p.id == id) }
 
-pub fn name(source: &str) -> &str { provider(source).map_or("Your service", |p| p.name) }
-pub fn company(source: &str) -> &str { provider(source).map_or("the service you connected", |p| p.company) }
+pub fn name(source: &str) -> &str { if source == code::SOURCE { "Claude Code" } else { provider(source).map_or("Your service", |p| p.name) } }
+pub fn company(source: &str) -> &str { if source == code::SOURCE { "Anthropic" } else { provider(source).map_or("the service you connected", |p| p.company) } }
 
 /// Where this source lives. The address only matters for "other".
 pub fn site(source: &str, address: &str) -> Option<Site> {

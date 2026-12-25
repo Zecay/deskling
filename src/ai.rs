@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::accounts::{self, Key};
+use crate::code;
 use crate::ear;
 use crate::net::{self, base64, here, Body, Dialect, Endpoint, Place, Response, Trouble};
 use crate::ollama;
@@ -269,7 +270,13 @@ pub fn asked_for(text: &str) -> Option<Trick> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Reply { pub text: String, pub trick: Option<Trick> }
+pub struct Reply { pub text: String, pub trick: Option<Trick>,
+    /// Where to click, and whether that was the last step. Only when you asked to be shown something.
+    pub point: Option<Point>, pub done: bool }
+
+/// Something on your screen: a number from the list they got, or a rough place in the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Point { Spot(usize), At(f32, f32) }
 
 impl Reply {
     /// The reply as the model should have written it. Remembering it this way keeps the model using tags.
@@ -344,7 +351,78 @@ pub fn read_reply(raw: &str, name: &str) -> Reply {
         let cut: String = line.chars().take(MAX_REPLY - 1).collect();
         line = format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |c| c.0).trim_end_matches([',', ';', ':']));
     }
-    Reply { text: line, trick: found }
+    Reply { text: line, trick: found, ..Reply::default() }
+}
+
+/// Takes "[point 12]", "[point 40% 75%]" and "[done]" out of an answer.
+fn signs(raw: &str) -> (String, Option<Point>, bool) {
+    let (mut out, mut rest, mut point, mut done) = (String::new(), raw, None, false);
+    while let Some(i) = rest.find('[') {
+        let inside = rest[i + 1..].find(']').map(|j| &rest[i + 1..i + 1 + j]).filter(|t| t.chars().count() <= 80);
+        let Some(inside) = inside else { out.push_str(&rest[..=i]); rest = &rest[i + 1..]; continue };
+        let low = inside.trim().to_lowercase();
+        let numbers: Vec<f32> = low.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|n| n.trim_matches('.').parse().ok()).collect();
+        let first = out.trim().is_empty() && rest[..i].trim().is_empty();
+        let pointing = ["point", "click", "number"].iter().any(|w| low.starts_with(w)) || (first && low.chars().all(|c| c.is_ascii_digit()) && !low.is_empty());
+        out.push_str(&rest[..i]);
+        match numbers[..] {
+            [x, y, ..] if pointing && low.contains('%') => { point.get_or_insert(Point::At((x / 100.0).min(1.0), (y / 100.0).min(1.0))); }
+            [n, ..] if pointing => { point.get_or_insert(Point::Spot(n as usize)); }
+            _ if pointing && low.split_whitespace().count() == 1 => {}
+            _ if ["done", "finished", "all done"].contains(&low.as_str()) => done = true,
+            _ => out.push_str(&rest[i..i + inside.len() + 2]),
+        }
+        rest = &rest[i + inside.len() + 2..];
+    }
+    (out + rest, point, done)
+}
+
+/// Small models sometimes name the button and forget the number.
+fn named_in(text: &str, names: &[String]) -> Option<usize> {
+    let tidy = |t: &str| format!(" {} ", t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" "));
+    let text = tidy(text);
+    names.iter().enumerate().map(|(i, n)| (i, tidy(n))).filter(|(_, n)| n.trim().chars().count() > 2 && text.contains(n.as_str()))
+        .max_by_key(|(i, n)| (n.len(), std::cmp::Reverse(*i))).map(|(i, _)| i + 1)
+}
+
+/// What they get when you ask where to click.
+#[derive(Clone, Debug, Default)]
+pub struct Help { pub window: String, /** Such as: button "Save". */ pub spots: Vec<String>, pub names: Vec<String>, pub walk: Option<Steps> }
+
+/// A walkthrough: what it's for and what was already said.
+#[derive(Clone, Debug, Default)]
+pub struct Steps { pub goal: String, pub said: Vec<String> }
+
+impl Help {
+    fn note(&self) -> String {
+        let mut t = String::new();
+        if let Some(w) = &self.walk {
+            t += &format!("\n\n(You're showing them how to do this, one step at a time: \"{}\".", w.goal);
+            if w.said.is_empty() { t += " This is the first step."; } else {
+                t += " Your steps so far, which they did:";
+                for (i, s) in w.said.iter().enumerate().skip(w.said.len().saturating_sub(12)) { t += &format!(" {}. {s}", i + 1); }
+            }
+            t += " Look at how it is now and say only the very next step, in one short sentence. Don't repeat a step they already did. If everything is done, start with [done] and say so.)";
+        }
+        let place = if self.window.is_empty() { "on their screen".to_string() } else { format!("in \"{}\"", self.window) };
+        if self.spots.len() > 3 {
+            t += &format!("\n\n(You can point at one thing {place} with a tag at the start of your answer. This is what can be clicked right now:");
+            for (i, s) in self.spots.iter().enumerate() { t += &format!("\n{} {s}", i + 1); }
+            t += "\nTo point at number 7, start with [point 7]. Always do that for the thing they should click. If it isn't in the list, don't point, and say in words where to find it.)";
+        } else {
+            t += &format!("\n\n(You can point at one place {place}. Start your answer with how far it is from the left and from the top of the picture, like [point 40% 75%] for a bit left of the middle and near the bottom. Aim for the middle of the thing they should click. If it isn't in the picture, don't point.)");
+        }
+        t
+    }
+
+    /// Checks what they pointed at. Something that isn't there is nothing.
+    fn check(&self, point: Option<Point>, text: &str) -> Option<Point> {
+        match point {
+            Some(Point::Spot(n)) if n == 0 || n > self.spots.len() => None,
+            None => named_in(text, &self.names).map(Point::Spot),
+            p => p,
+        }
+    }
 }
 
 // ---- asking -------------------------------------------------------------------------------
@@ -356,6 +434,18 @@ pub struct Message { pub mine: bool, pub text: String }
 #[derive(Clone)]
 pub struct Picture { pub jpeg: Arc<Vec<u8>>, pub front: String }
 
+const SPEECH: &str = "You talk in a small speech bubble, so answer in one or two short sentences, in the same language the user writes in. Plain text only: no lists, no markdown, no emoji.\n\
+    You are small but very clever, and you know as much as any good assistant. When they ask a question, always start with the correct answer. Never say you're just a pet.";
+const SEEING: &str = "Say what is really in it, and read the text that matters. If you can't make something out, say so instead of guessing.";
+const BLIND: &str = "You can look at it when they press the eye button next to the text box, or ask you to look at their screen.";
+const HANDS_OFF: &str = "You can't open apps or change anything on the PC.";
+
+fn about_tricks() -> String {
+    let tricks = TRICKS.iter().map(|t| format!("[{}]", t.0)).collect::<Vec<_>>().join(" ");
+    format!("You can do one trick by starting your answer with its tag. The tags are: {tricks}. If they ask for one of these, use its tag. Otherwise use a tag only when it fits. [come] walks to their mouse pointer. The tag really does the trick, so don't describe it and never draw with letters. Always add a few words after the tag.\n\
+        Examples: \"dance for me\" gets \"[dance] Watch this!\", \"draw a heart\" gets \"[heart] Here you go!\", \"come here\" gets \"[come] On my way!\". A question gets its answer, without a tag.")
+}
+
 /// Who the buddy is. `style` is the user's own words about their personality.
 fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) -> String {
     // What's the same for everyone comes first, so the model only has to read it once.
@@ -364,19 +454,20 @@ fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) ->
         ("", c) => format!("You have no name yet, but they call you {c}, after your colour."),
         (n, _) => format!("Your name is {n}."),
     };
-    let tricks = TRICKS.iter().map(|t| format!("[{}]", t.0)).collect::<Vec<_>>().join(" ");
     let style = if style.trim().is_empty() { "You are warm, playful and a little cheeky.".to_string() } else { format!("Your personality: {}.", style.trim().trim_end_matches('.')) };
-    let eyes = if looking {
-        "The picture is their screen right now, taken because they asked you to look. Say what is really in it, and read the text that matters. If you can't make something out, say so instead of guessing. You can't open apps or change anything on the PC."
-    } else {
-        "You can't see their screen right now. You can look at it when they press the eye button next to the text box, or ask you to look at their screen. You can't open apps or change anything on the PC."
-    };
-    format!("You are a tiny pixel-art pet living on the user's Windows desktop. You walk on their taskbar and windows. {style}\n\
-        You talk in a small speech bubble, so answer in one or two short sentences, in the same language the user writes in. Plain text only: no lists, no markdown, no emoji.\n\
-        You are small but very clever, and you know as much as any good assistant. When they ask a question, always start with the correct answer. Never say you're just a pet.\n\
-        You can do one trick by starting your answer with its tag. The tags are: {tricks}. If they ask for one of these, use its tag. Otherwise use a tag only when it fits. [come] walks to their mouse pointer. The tag really does the trick, so don't describe it and never draw with letters. Always add a few words after the tag.\n\
-        Examples: \"dance for me\" gets \"[dance] Watch this!\", \"draw a heart\" gets \"[heart] Here you go!\", \"come here\" gets \"[come] On my way!\". A question gets its answer, without a tag.\n\
-        If asked what you run on, it's the model {model}. {eyes} {who}")
+    let eyes = if looking { format!("The picture is their screen right now, taken because they asked you to look. {SEEING}") } else { format!("You can't see their screen right now. {BLIND}") };
+    format!("You are a tiny pixel-art pet living on the user's Windows desktop. You walk on their taskbar and windows. {style}\n{SPEECH}\n{}\n\
+        If asked what you run on, it's the model {model}. {eyes} {HANDS_OFF} {who}", about_tricks())
+}
+
+/// The same for Claude Code, which answers for every buddy in one long conversation.
+pub fn rules_for_code() -> String {
+    format!("You are the voice of Deskling: tiny pixel-art pets living on the user's Windows desktop. They walk on the taskbar and windows.\n\n\
+        What the user says to them arrives as a message with a <channel source=\"{}\"> tag. For every message, call the answer tool exactly once, with its question number and what the buddy says. Only that text reaches the user, so don't write anything else, and don't do anything else.\n\
+        In the tag, \"buddy\" is the name of the one who answers, and \"personality\" is how they are. Without a personality they are warm, playful and a little cheeky. Speak as that buddy.\n\
+        If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} Without it you can't see their screen. {BLIND} {HANDS_OFF}\n\n\
+        {SPEECH}\n{}\n\n\
+        If asked what you run on, you are Claude, through their own Claude Code.\n", code::NAME, about_tricks())
 }
 
 /// The error in its own words, and the short code that goes with it.
@@ -423,7 +514,7 @@ fn pause_in(body: &[u8]) -> Option<u32> {
 /// Small models sometimes repeat one word forever, until the app stops them. The next try usually goes fine.
 fn ran_in_circles(t: &Trouble) -> bool { matches!(t, Trouble::Refused(why) if why.contains("repeat limit")) }
 
-struct Ask<'a> { system: String, history: &'a [Message], text: String, picture: Option<&'a Picture> }
+struct Ask<'a> { system: String, history: &'a [Message], text: String, picture: Option<&'a Picture>, buddy: &'a str, style: &'a str }
 
 /// The same question in the words each kind of service understands.
 fn body_for(dialect: Dialect, model: &str, q: &Ask) -> Value {
@@ -457,7 +548,7 @@ fn extras(at: &Place, model: &str, most: u32) -> Vec<Value> {
             if model.contains("haiku") { all.remove(0); }
             all
         }
-        Place::Away(_) => vec![json!({"max_completion_tokens": most, "reasoning_effort": "low"}), json!({"max_completion_tokens": most}), json!({"max_tokens": most}), json!({})],
+        _ => vec![json!({"max_completion_tokens": most, "reasoning_effort": "low"}), json!({"max_completion_tokens": most}), json!({"max_tokens": most}), json!({})],
     }
 }
 
@@ -465,6 +556,8 @@ fn extras(at: &Place, model: &str, most: u32) -> Vec<Value> {
 static WORKED: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 
 fn ask_model(at: &Place, key: Option<&Key>, model: &str, q: &Ask, stop: &AtomicBool) -> Result<String, Trouble> {
+    // It remembers the conversation by itself, so it only gets what's new.
+    if *at == Place::Code { return code::ask(&code::Said { text: &q.text, buddy: q.buddy, style: q.style, picture: q.picture.map(|p| p.jpeg.clone()) }, stop); }
     let dialect = if let Place::Away(s) = at { s.dialect } else { Dialect::OpenAi };
     let base = body_for(dialect, model, q);
     let (path, limit) = (if dialect == Dialect::Claude { "/messages" } else { "/chat/completions" }, if at.online() { ONLINE_FOR } else { ANSWER_FOR });
@@ -519,7 +612,7 @@ fn patiently<T>(stop: &AtomicBool, mut ask: impl FnMut() -> Result<T, Trouble>) 
 /// One buddy who's going to answer.
 pub struct Speaker { pub buddy: u32, pub name: String, pub called: String, pub history: Vec<Message> }
 
-pub struct Question { pub who: Vec<Speaker>, pub crowd: usize, pub style: String, pub wish: Wish, pub text: String, pub order: Option<Trick>, pub picture: Option<Picture> }
+pub struct Question { pub who: Vec<Speaker>, pub crowd: usize, pub style: String, pub wish: Wish, pub text: String, pub order: Option<Trick>, pub picture: Option<Picture>, pub help: Option<Help> }
 
 /// One buddy's answer. `last` is true when nobody else is going to say anything.
 pub struct Answer { pub buddy: u32, pub asked: String, pub looked: bool, pub result: Result<Reply, String>, pub last: bool,
@@ -546,6 +639,8 @@ fn explain(t: &Trouble, source: &str) -> String {
     let online = source != THIS_PC;
     let who = accounts::name(source);
     match t {
+        Trouble::Unreachable if source == code::SOURCE => "Claude Code isn't open. Open it in Studio, on the AI chat page.".into(),
+        Trouble::TooSlow if source == code::SOURCE => "Claude Code didn't answer. Look at its window, it may be asking you something.".into(),
         Trouble::Unreachable if online => format!("I can't reach {who}. Check your internet connection."),
         Trouble::Unreachable => "I can't find a model app. Open Ollama or LM Studio, then ask me again.".into(),
         Trouble::TooSlow if online => format!("{who} took too long to answer. Try again."),
@@ -579,6 +674,7 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             known.local = look(q.wish.local_address());
             let _ = tell.send(News::Found(known.local.clone()));
         }
+        if q.wish.source == code::SOURCE && known.account.is_none() { return Err(Trouble::Unreachable); }
         if q.wish.online() && known.account.is_none() {
             let found = look_online(&q.wish.source, &q.wish.address)?;
             let _ = tell.send(News::Account { source: q.wish.source.clone(), address: q.wish.address.clone(), result: Ok(found.clone()) });
@@ -599,13 +695,15 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             // Small models like to say they can't, while the buddy is already doing it.
             if q.order.is_some() { text += "\n\n(You're already doing it right now, on the desktop. Just add a few cheerful words to go with it.)"; }
             else if q.crowd > 1 { text += &group_note(q.crowd, &said); }
+            if let Some(h) = &q.help { text += &h.note(); }
             let mut first = None;       // the first problem says the most
             let raw = loop {
                 let (server, model) = &line[turn];
-                let ask = Ask { system: persona(&who.name, &who.called, &q.style, model, q.picture.is_some()), history: &who.history, text: text.clone(), picture: q.picture.as_ref() };
+                let ask = Ask { system: persona(&who.name, &who.called, &q.style, model, q.picture.is_some()), history: &who.history, text: text.clone(), picture: q.picture.as_ref(), buddy: &who.called, style: &q.style };
                 let mut raw = patiently(stop, || ask_model(&server.at, key.as_ref(), model, &ask, stop));
                 // Even good models send an empty message now and then, or get stuck on a word.
-                let nothing = match &raw { Ok(r) => read_reply(r, &who.name) == Reply::default(), Err(e) => ran_in_circles(e) };
+                let shows = |r: &str| q.help.is_some() && { let (_, point, done) = signs(r); point.is_some() || done };
+                let nothing = match &raw { Ok(r) => read_reply(r, &who.name) == Reply::default() && !shows(r), Err(e) => ran_in_circles(e) };
                 if nothing { raw = ask_model(&server.at, key.as_ref(), model, &ask, stop); }
                 if let Err(Trouble::Gone(_)) = &raw {
                     if *model != q.wish.model { let _ = tell.send(News::Gone { source: q.wish.source.clone(), model: model.clone() }); }
@@ -624,11 +722,14 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
                 Err(_) => return Ok(()),      // someone already answered, so that will do
                 Ok(raw) => raw,
             };
+            let (raw, point, done) = if q.help.is_some() { signs(&raw) } else { (raw, None, false) };
             let mut reply = read_reply(&raw, &who.name);
+            if let Some(h) = &q.help { reply = Reply { point: if done { None } else { h.check(point, &reply.text) }, done, trick: None, ..reply }; }
             if q.order.is_some() { reply.trick = q.order; }
             if reply.text.is_empty() {
-                if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
-                reply.text = "♪".into();
+                if reply.point.is_some() || reply.done { reply.text = if reply.done { "All done!" } else { "Click here!" }.into(); }
+                else if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
+                if reply.text.is_empty() { reply.text = "♪".into(); }
             }
             said.push((who.called.clone(), reply.text.clone()));
             each(who, reply, i + 1 == q.who.len());
@@ -717,6 +818,9 @@ pub struct Ai {
     pub installed: bool,
     /// It's being opened right now.
     pub waking: bool,
+    /// Claude Code is on this PC, and when it was opened from here.
+    pub has_code: bool,
+    pub opened_code: Option<Instant>,
     /// The end of the saved key for each service that has one.
     pub tails: HashMap<String, String>,
     keys_read: bool,
@@ -735,7 +839,7 @@ pub enum Event { Answer(Answer), Heard(Result<String, String>), Pulled(bool), Aw
 impl Ai {
     pub fn new() -> Self {
         let (tell, news) = channel();
-        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, last_problem: None, installed: false, waking: false, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
+        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, last_problem: None, installed: false, waking: false, has_code: false, opened_code: None, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
     }
 
     pub fn look(&mut self, w: &Wish) {
@@ -750,6 +854,18 @@ impl Ai {
     pub fn can_wake(&self, w: &Wish) -> bool {
         let there = w.local_address().trim().is_empty() || Endpoint::parse(w.local_address()).is_some_and(|e| e.port == KNOWN[0].0);
         self.installed && !self.known.has_ollama() && there
+    }
+
+    /// They talk through Claude Code, but it isn't open or hasn't connected yet.
+    pub fn code_shut(&self, w: &Wish) -> bool { w.source == code::SOURCE && self.known.account.is_none() }
+
+    /// Opens Claude Code in its own window. It connects by itself once you've answered its questions there.
+    pub fn open_code(&mut self, w: &Wish) -> bool {
+        let r = code::open(&w.model);
+        self.opened_code = r.is_ok().then(Instant::now);
+        self.last_problem = r.err();
+        self.version += 1;
+        self.opened_code.is_some()
     }
 
     /// Opens Ollama and waits until it answers.
@@ -828,7 +944,7 @@ impl Ai {
                 ended |= last;
                 let _ = tell.send(News::Answer(ticket, Answer { buddy: who.buddy, asked: q.text.clone(), looked, result: Ok(reply), last, asleep: false }));
             });
-            let asleep = result == Err(Trouble::Unreachable) && !q.wish.online();
+            let asleep = result == Err(Trouble::Unreachable) && (!q.wish.online() || q.wish.source == code::SOURCE);
             let result = match result {
                 Err(Trouble::Cancelled) => return,
                 Ok(()) if ended => return,
@@ -922,12 +1038,23 @@ impl Ai {
 
     /// The next thing that happened, if there is one.
     pub fn poll(&mut self, w: &Wish) -> Option<Event> {
+        if w.source == code::SOURCE {
+            code::prepare();
+            let up = code::connected();
+            if up == self.known.account.is_none() {
+                self.known.account = up.then(|| Server { name: accounts::name(code::SOURCE).into(), at: Place::Code, models: vec![Model { id: accounts::name(code::SOURCE).into(), sees: Some(true), hears: false }] });
+                self.last_problem = None;
+                self.version += 1;
+                if up { self.opened_code = None; return Some(Event::Awake(true)); }
+            }
+        }
         while let Ok(n) = self.news.try_recv() {
             match n {
                 News::Found(servers) => {
                     self.looking = false;
                     self.looked = Some(Instant::now());
                     self.installed = servers.iter().any(|s| s.name == KNOWN[0].1) || ollama::installed().is_some();
+                    self.has_code = code::installed().is_some();
                     self.known.local = servers;
                     self.version += 1;
                 }
@@ -1015,8 +1142,8 @@ mod tests {
     fn server(at: &Endpoint, models: Vec<Model>) -> Server { Server { name: "Test".into(), at: local(at), models } }
     fn known(at: &Endpoint, models: Vec<Model>) -> Known { Known { local: vec![server(at, models)], account: None } }
     fn speaker(buddy: u32, name: &str) -> Speaker { Speaker { buddy, name: name.into(), called: if name.is_empty() { "Pink".into() } else { name.into() }, history: Vec::new() } }
-    fn question(text: &str) -> Question { Question { who: vec![speaker(3, "Bean")], crowd: 1, style: String::new(), wish: Wish::default(), text: text.into(), order: None, picture: None } }
-    fn plain(text: &str) -> Ask<'_> { Ask { system: String::new(), history: &[], text: text.into(), picture: None } }
+    fn question(text: &str) -> Question { Question { who: vec![speaker(3, "Bean")], crowd: 1, style: String::new(), wish: Wish::default(), text: text.into(), order: None, picture: None, help: None } }
+    fn plain(text: &str) -> Ask<'_> { Ask { system: String::new(), history: &[], text: text.into(), picture: None, buddy: "", style: "" } }
     fn try_it(at: &Endpoint) -> Result<String, Trouble> { ask_model(&local(at), None, "m", &plain("hey"), &AtomicBool::new(false)) }
     fn answers(q: &Question, k: Known) -> (Result<(), Trouble>, Vec<(u32, Reply, bool)>) {
         let (tell, _news) = channel();
@@ -1028,28 +1155,69 @@ mod tests {
     #[test]
     fn replies_are_cleaned_up_and_tricks_found() {
         let r = |raw: &str| read_reply(raw, "Bean");
-        assert_eq!(r("[dance] Sure, watch this!"), Reply { text: "Sure, watch this!".into(), trick: Some(Trick::Act("dance")) });
-        assert_eq!(r("*waves happily* Hi there"), Reply { text: "Hi there".into(), trick: Some(Trick::Act("wave")) });
+        assert_eq!(r("[dance] Sure, watch this!"), Reply { text: "Sure, watch this!".into(), trick: Some(Trick::Act("dance")), ..Reply::default() });
+        assert_eq!(r("*waves happily* Hi there"), Reply { text: "Hi there".into(), trick: Some(Trick::Act("wave")), ..Reply::default() });
         assert_eq!(r("Bean: \"I love **bold** moves\"").text, "I love bold moves");
-        assert_eq!(r("<think>hmm [explode]\nyes</think>\n\nFour."), Reply { text: "Four.".into(), trick: None });
+        assert_eq!(r("<think>hmm [explode]\nyes</think>\n\nFour."), Reply { text: "Four.".into(), trick: None, ..Reply::default() });
         assert_eq!(r("lost the start</think>Four.").text, "Four.");
         assert_eq!(r("<think>never finished"), Reply::default());
-        assert_eq!(r("[format C:] Done"), Reply { text: "Done".into(), trick: None }, "an unknown tag does nothing");
+        assert_eq!(r("[format C:] Done"), Reply { text: "Done".into(), trick: None, ..Reply::default() }, "an unknown tag does nothing");
         assert_eq!(r("[jump][explode] Whee").trick, Some(Trick::Act("jump")), "only the first counts");
         for plain in ["2 * 3 = 6 and 4 * 2 = 8", "5*3 and 4*2", "Use list[i] or [1, 2] in C#", "Press [Enter] then wait"] { assert_eq!(r(plain).text, plain); }
         assert_eq!(r("That was *really* good").text, "That was really good");
-        assert_eq!(r("Hi! *does a backflip*"), Reply { text: "Hi!".into(), trick: Some(Trick::Act("backflip")) });
+        assert_eq!(r("Hi! *does a backflip*"), Reply { text: "Hi!".into(), trick: Some(Trick::Act("backflip")), ..Reply::default() });
         assert_eq!(r("# Title\n* one\n- two").text, "Title one two");
         assert_eq!(r("[waving my paws around, I launch into a flawless backflip]").text, "waving my paws around, I launch into a flawless backflip");
         assert_eq!(r("dancing is fun").trick, None, "only tags are orders");
         assert_eq!(trick("dancing"), Some(Trick::Act("dance")));
         let long = r(&"word ".repeat(400)).text;
         assert!(long.chars().count() <= MAX_REPLY && long.ends_with("word…"));
-        assert_eq!(r("[love]\n   /\\   \n  /  \\  \n  \\  /\n   \\/  "), Reply { text: String::new(), trick: Some(Trick::Act("love")) });
+        assert_eq!(r("[love]\n   /\\   \n  /  \\  \n  \\  /\n   \\/  "), Reply { text: String::new(), trick: Some(Trick::Act("love")), ..Reply::default() });
         assert_eq!(r("Here!\n /\\_/\\\n( o.o )\n > ^ <\n \\_/").text, "Here! ( o.o ) > ^ <");
         assert_eq!((r("Hmm :/").text, r("a/b\nc|d").text), ("Hmm :/".into(), "a/b c|d".into()));
         for raw in ["[dance] Sure!", "[heart] Here you go!", "Just words."] { assert_eq!(r(raw).tagged(), raw); }
         assert_eq!(r("🦀 héllo [").text, "🦀 héllo [");
+    }
+
+    #[test]
+    fn pointing_is_understood_also_when_it_is_sloppy() {
+        let s = |t: &str| { let (a, b, c) = signs(t); (a.trim().to_string(), b, c) };
+        assert_eq!(s("[point 12] Click Save."), ("Click Save.".into(), Some(Point::Spot(12)), false));
+        assert_eq!(s("[Point: 3 button] Now [point 4]"), ("Now".into(), Some(Point::Spot(3)), false));
+        assert_eq!(s("[7] That one"), ("That one".into(), Some(Point::Spot(7)), false));
+        assert_eq!(s("[point 40% 75.5%] There"), ("There".into(), Some(Point::At(0.4, 0.755)), false));
+        assert_eq!(s("[done] You did it!"), ("You did it!".into(), None, true));
+        assert_eq!(s("[point] Press [Enter] or list[2]"), ("Press [Enter] or list[2]".into(), None, false));
+        assert_eq!(s("no end [point 3"), ("no end [point 3".into(), None, false));
+        let h = Help { spots: ["button \"Save\"", "button \"Save as\"", "button \"OK\"", "tab \"View\""].map(String::from).to_vec(), names: ["Save", "Save as", "OK", "View"].map(String::from).to_vec(), ..Help::default() };
+        assert_eq!(h.check(Some(Point::Spot(4)), ""), Some(Point::Spot(4)));
+        assert_eq!((h.check(Some(Point::Spot(0)), ""), h.check(Some(Point::Spot(5)), "")), (None, None), "not in the list");
+        assert_eq!(h.check(None, "Click the \"Save as\" button."), Some(Point::Spot(2)), "the longest name wins");
+        assert_eq!(h.check(None, "Now overview it"), None);
+        assert!(h.note().contains("\n2 button \"Save as\"") && Help::default().note().contains("[point 40% 75%]"));
+    }
+
+    #[test]
+    fn a_walkthrough_says_what_was_done_and_comes_back_with_a_place() {
+        let (at, rx) = pretend(vec![ok(&said("[point 2] Now click Export.")), ok(&said("[done]"))]);
+        let walk = |said: &[&str]| Help { window: "Notes".into(), spots: vec!["button \"A\"".into(), "button \"Export\"".into(), "tab \"C\"".into(), "tab \"D\"".into()], names: Vec::new(), walk: Some(Steps { goal: "export it".into(), said: said.iter().map(|s| s.to_string()).collect() }) };
+        let (_, got) = answers(&Question { help: Some(walk(&["Click File."])), ..question("export it") }, known(&at, vec![model("m")]));
+        assert_eq!((got[0].1.text.as_str(), got[0].1.point, got[0].1.done), ("Now click Export.", Some(Point::Spot(2)), false));
+        let sent = rx.recv().unwrap().1["messages"][1]["content"].as_str().unwrap().to_string();
+        assert!(sent.contains("1. Click File.") && sent.contains("\n2 button \"Export\"") && sent.contains("in \"Notes\""), "{sent}");
+        let (_, got) = answers(&Question { help: Some(walk(&["x"])), ..question("export it") }, known(&at, vec![model("m")]));
+        assert_eq!((got[0].1.text.as_str(), got[0].1.point, got[0].1.done), ("All done!", None, true));
+    }
+
+    #[test]
+    fn claude_code_gets_the_same_rules_but_no_key_or_address() {
+        let rules = rules_for_code();
+        assert!(rules.contains("[backflip]") && rules.contains("deskling-chat") && rules.contains("answer tool"));
+        assert!(accounts::site(code::SOURCE, "").is_none() && accounts::provider(code::SOURCE).is_none());
+        let w = Wish { source: code::SOURCE.into(), ..Wish::default() };
+        assert!(w.online());
+        let (r, got) = answers(&Question { wish: w, ..question("hi") }, Known::default());
+        assert_eq!((r, got.len()), (Err(Trouble::Unreachable), 0));
     }
 
     #[test]
@@ -1220,7 +1388,7 @@ mod tests {
         ai.ask(Question { who: vec![speaker(3, "Bean"), speaker(5, "")], crowd: 2, ..question("hello") });
         let mut got = Vec::new();
         while ai.busy() { if let Some(Event::Answer(a)) = ai.poll(&Wish::default()) { got.push((a.result.unwrap(), a.last)); } }
-        assert_eq!(got, [(Reply { text: "Hi!".into(), trick: None }, false), (Reply::default(), true)]);
+        assert_eq!(got, [(Reply { text: "Hi!".into(), trick: None, ..Reply::default() }, false), (Reply::default(), true)]);
     }
 
     #[test]
@@ -1240,7 +1408,7 @@ mod tests {
     fn claude_is_asked_in_its_own_words() {
         let picture = Picture { jpeg: Arc::new(b"foo".to_vec()), front: String::new() };
         let history = [Message { mine: false, text: "a".into() }, Message { mine: true, text: "b".into() }];
-        let v = body_for(Dialect::Claude, "claude-opus-5-6", &Ask { system: "be nice".into(), history: &history, text: "c".into(), picture: Some(&picture) });
+        let v = body_for(Dialect::Claude, "claude-opus-5-6", &Ask { system: "be nice".into(), history: &history, text: "c".into(), picture: Some(&picture), buddy: "", style: "" });
         assert_eq!((v["system"].as_str(), v["max_tokens"].as_u64(), v["messages"].as_array().unwrap().len()), (Some("be nice"), Some(4000), 3));
         assert_eq!(v["messages"][2]["content"][0]["source"], json!({"type": "base64", "media_type": "image/jpeg", "data": "Zm9v"}));
         assert!(v["temperature"].is_null() && v["thinking"].is_null());

@@ -553,7 +553,7 @@ impl App {
     fn place_grab(&mut self) {
         let (cx, cy) = self.last_cursor;
         // Studio and the taskbar always win: a giant buddy must never block the way to turn him off.
-        let reserved = self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
+        let reserved = self.marked(cx, cy) || self.bar.as_ref().is_some_and(|b| b.covers(cx as i32, cy as i32)) || self.studio.as_ref().is_some_and(|st| st.covers(cx as i32, cy as i32))
             || self.platforms.iter().filter(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2).map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) < cy
                 && self.platforms.iter().any(|p| p.kind == Kind::Floor && p.x1 <= cx && cx <= p.x2);
         let above = self.studio.as_ref().filter(|st| st.is_on_top()).map_or(HWND_TOPMOST, Studio::hwnd);
@@ -890,6 +890,7 @@ impl App {
         if out.remove_key { self.remove_key(); }
         if out.download { self.ai.download(); }
         if out.stop_download { self.ai.stop_download(); }
+        if out.open_code { let w = self.settings.wish(); self.ai.open_code(&w); }
         if out.wake { let w = self.settings.wish(); self.ai.wake(&w); }
         if wish(&self.settings) != before { self.source_changed(); }
         if self.settings.closed_screens != closed { self.refresh_rooms(); }

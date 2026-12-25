@@ -7,6 +7,7 @@
 //! their requests start with an HTTP line, so this stops a site from smuggling a command in the body.
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 
@@ -21,9 +22,15 @@ pub fn default_port() -> u16 {
     std::env::var("DESKLING_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
 }
 
+static PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
+
+/// The port this Deskling listens on.
+pub fn port() -> u16 { PORT.load(Ordering::Relaxed) }
+
 /// Binds the port (an error means another buddy owns it) and serves on background threads.
 pub fn serve(port: u16, inbox: Sender<Request>) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
+    PORT.store(port, Ordering::Relaxed);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let inbox = inbox.clone();
@@ -51,6 +58,8 @@ fn handle(conn: TcpStream, inbox: Sender<Request>) -> std::io::Result<()> {
             writer.write_all(b"{\"ok\":false,\"msg\":\"bad request\"}\n")?;
             return Ok(());
         };
+        // The helper that Claude Code runs. It has to know this run's key, and then it keeps the line for itself.
+        if cmd == "link" { return crate::code::serve(&args, reader, writer); }
         let (tx, rx) = channel();
         if inbox.send(Request { cmd, args, reply: tx }).is_err() { return Ok(()); }
         let (ok, msg) = rx.recv_timeout(Duration::from_secs(3)).unwrap_or((false, "buddy is busy, try again".into()));

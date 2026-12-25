@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, H
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 use crate::brain::Room;
+use crate::who::Which;
 
 type Area = (i32, i32, i32, i32);
 
@@ -71,6 +72,38 @@ unsafe fn lookup() -> Option<HashMap<String, (String, String)>> {
         out.entry(text(&source.viewGdiDeviceName)).or_insert((text(&target.monitorDevicePath), text(&target.monitorFriendlyDeviceName).trim().to_string()));
     }
     Some(out)
+}
+
+/// Whether they stand next to each other, or on top of each other.
+fn beside(list: &[Monitor]) -> bool { list.windows(2).all(|m| m[0].area.2 <= m[1].area.0) }
+fn stacked(list: &[Monitor]) -> bool { !beside(list) && list.windows(2).all(|m| m[0].area.0 < m[1].area.2 && m[1].area.0 < m[0].area.2) }
+
+/// Its place from the top, for stacked ones.
+fn from_top(list: &[Monitor]) -> Vec<usize> { let mut order: Vec<usize> = (0..list.len()).collect(); order.sort_by_key(|i| list[*i].area.1); order }
+
+/// What people call this one: "left screen", or just "screen" when it's the only one.
+pub fn call(list: &[Monitor], i: usize) -> String {
+    let n = list.len();
+    let place = match i { _ if n < 2 => return "screen".into(), 0 => "left", _ if i + 1 == n => "right", _ if n == 3 => "middle", _ => "" };
+    if beside(list) && !place.is_empty() { return format!("{place} screen"); }
+    if n == 2 && stacked(list) { return if from_top(list)[0] == i { "top screen" } else { "bottom screen" }.into(); }
+    format!("screen {}", i + 1)
+}
+
+/// The one they mean. `now` is the one you're working on.
+pub fn find(list: &[Monitor], which: Which, now: usize) -> Option<usize> {
+    let n = list.len();
+    match which {
+        _ if n == 0 => None,
+        Which::Left => Some(0),
+        Which::Right => Some(n - 1),
+        Which::Middle => (n > 2).then_some(n / 2),
+        Which::Top => from_top(list).first().copied(),
+        Which::Bottom => from_top(list).last().copied(),
+        Which::Main => list.iter().position(|m| m.main),
+        Which::Other => Some((now + 1) % n),
+        Which::Number(k) => (1..=n).contains(&k).then(|| k - 1),
+    }
 }
 
 /// The monitors buddies may use. They always need somewhere to be, so with none left it's all of them.
@@ -139,6 +172,18 @@ mod tests {
         // An L shape: the two that are left touch, but a box around them would take in the closed one.
         let l = vec![at("a", (0, 0, 100, 100)), at("b", (100, 0, 200, 100)), at("c", (0, 100, 100, 200))];
         assert_eq!(rooms(&l, &no(&["a"])).len(), 2);
+    }
+
+    #[test]
+    fn monitors_are_called_what_people_call_them() {
+        let names = |l: &[Monitor]| (0..l.len()).map(|i| call(l, i)).collect::<Vec<_>>();
+        assert_eq!(names(&row()), ["left screen", "middle screen", "right screen"]);
+        assert_eq!(names(&row()[..1]), ["screen"]);
+        let two = &row()[..2];
+        assert_eq!((find(two, Which::Left, 1), find(two, Which::Other, 1), find(two, Which::Other, 0), find(two, Which::Main, 1), find(two, Which::Number(3), 0), find(two, Which::Middle, 0)), (Some(0), Some(0), Some(1), Some(0), None, None));
+        let tower = [at("low", (0, 1080, 1920, 2160)), at("high", (100, 0, 2020, 1080))];
+        assert_eq!(names(&tower), ["bottom screen", "top screen"]);
+        assert_eq!((find(&tower, Which::Top, 0), find(&tower, Which::Bottom, 0)), (Some(1), Some(0)));
     }
 
     #[test]

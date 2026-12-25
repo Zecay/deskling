@@ -3,6 +3,7 @@
 //!     deskling                start
 //!     deskling --quit         ask a running buddy to close
 //!     deskling --mcp          speak MCP over stdin and stdout, for Claude Code
+//!     deskling --link         started by Claude Code while your buddies talk through it
 //!     deskling --bench 10,50,100,200   measure, then exit
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -11,12 +12,14 @@ mod ai;
 mod app;
 mod bar;
 mod brain;
+mod code;
 mod crowd;
 mod ear;
 mod eyes;
 mod gpu;
 mod ipc;
 mod logo;
+mod mark;
 mod mcp;
 mod menu;
 mod net;
@@ -29,6 +32,7 @@ mod settings;
 mod shapes;
 mod region;
 mod sound;
+mod spots;
 mod voice;
 mod sprites;
 mod studio;
@@ -58,6 +62,10 @@ fn main() {
         return;
     }
     let port = value(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or_else(ipc::default_port);
+    if args.iter().any(|a| a == "--link") {
+        code::main(port);
+        return;
+    }
     if args.iter().any(|a| a == "--quit") {
         let (ok, msg) = ipc::send(port, "quit", &serde_json::json!({})).unwrap_or((false, "buddy is not running".into()));
         println!("{msg}");

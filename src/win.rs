@@ -186,6 +186,60 @@ unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::Win32::F
     TRUE
 }
 
+fn center_in(r: &RECT, area: &RECT) -> bool {
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+/// All windows from front to back, except ours and hidden ones, until `f` says stop.
+fn front_to_back(mut f: impl FnMut(HWND, &RECT) -> bool) {
+    unsafe {
+        let mut next = GetTopWindow(None);
+        while let Ok(w) = next {
+            if w.0.is_null() { break; }
+            next = GetWindow(w, GW_HWNDNEXT);
+            if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || class_name(w).starts_with("Deskling") || cloaked(w) { continue; }
+            if !f(w, &frame_rect(w)) { break; }
+        }
+    }
+}
+
+/// The app window in front on this monitor.
+pub fn top_window_on(area: RECT) -> HWND {
+    let mut found = HWND::default();
+    front_to_back(|w, r| { if is_app_window(w) && center_in(r, &area) { found = w; } found.0.is_null() });
+    found
+}
+
+/// Menus and other small windows this app has open on top of its window.
+pub fn menus_of(window: isize) -> Vec<isize> {
+    let owner = |w: HWND| { let mut p = 0; unsafe { GetWindowThreadProcessId(w, Some(&mut p)); } p };
+    let (mine, mut found) = (owner(HWND(window as *mut c_void)), Vec::new());
+    if mine == 0 { return found; }
+    front_to_back(|w, r| {
+        if w.0 as isize == window { return false; }
+        let real = r.right - r.left > 30 && r.bottom - r.top > 20;
+        if real && owner(w) == mine && !matches!(class_name(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { found.push(w.0 as isize); }
+        found.len() < 4
+    });
+    found
+}
+
+/// The taskbar on this monitor, while it's in view.
+pub fn taskbar_on(area: RECT) -> Option<isize> {
+    let mut found = None;
+    front_to_back(|w, r| { if matches!(class_name(w).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && center_in(r, &area) { found = Some(w.0 as isize); } found.is_none() });
+    found
+}
+
+/// Where a window is right now, or None while you can't see it.
+pub fn place_of(window: isize) -> Option<(i32, i32)> {
+    let w = HWND(window as *mut c_void);
+    if unsafe { !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() } { return None; }
+    let r = frame_rect(w);
+    Some((r.left, r.top))
+}
+
 /// Top edges a buddy can stand on, for taskbars and app windows.
 pub fn window_edges(own: &[isize], min_top: i32, max_bottom: i32) -> Vec<Edge> {
     let mut search = Search { own, min_top, max_bottom, found: Vec::new() };

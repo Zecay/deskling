@@ -38,7 +38,7 @@ const NUDGE: f64 = 5.0;               // moving less than this is still a click
 const ROW: f64 = 56.0;
 const CORNER: f32 = 26.0;
 const TEXT_X: f64 = 66.0;
-const TEXT_W: f64 = 362.0;
+const TEXT_W: f64 = 350.0;
 const HALO: f64 = 34.0;               // how far the glow reaches
 const TALLEST: f64 = 700.0;
 
@@ -56,7 +56,7 @@ const EN_CHANGE: usize = 0x300;
 const WM_MOUSELEAVE: u32 = 0x2A3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Input { Send, Escape, Mic, Eye, Close, Release, Focus(bool), Changed, Idea(usize), Who, Person(usize), Button(usize) }
+pub enum Input { Send, Escape, Mic, Eye, Close, Release, Focus(bool), Changed, Idea(usize), Who, Person(usize), Button(usize), Screens, Screen(usize), Next, Stop }
 
 /// What the microphone is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,7 +72,7 @@ pub struct Look { pub hint: String, pub coats: Vec<Color>, pub frame: usize, pub
 
 /// The last thing said to them, and what came back so far. `more` means someone is still thinking.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Said { pub asked: String, pub looked: bool, pub lines: Vec<Line>, pub more: bool }
+pub struct Said { pub asked: String, pub looked: bool, pub lines: Vec<Line>, pub more: bool, /** Part of a walkthrough, with buttons to go on or stop. */ pub walk: bool }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub failed: bool }
 
@@ -80,13 +80,20 @@ pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub fail
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card { pub text: String, pub buttons: Vec<String>, pub progress: Option<f32> }
 
+/// A monitor in the list behind the arrow, and whether they may look at it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View { pub name: String, pub note: String, pub on: bool }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Who, Chip(usize), Grip }
+enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Arrow, Who, Chip(usize), Grip }
+
+const WALK: [&str; 2] = ["Next step", "Stop"];
 
 /// How many people fit in the list. The rest are still there under Everyone.
 pub const MOST_PEOPLE: usize = 15;
-const LIT: usize = GRIP + 1;
+const LIT: usize = ARROW + 1;
 const GRIP: usize = 5 + MOST_PEOPLE + 1;
+const ARROW: usize = GRIP + 1;
 
 /// Mouse positions are on the desktop, because the bar moves along with them.
 enum Raw { Key(Input), Down((i32, i32)), Up((i32, i32)) }
@@ -254,10 +261,10 @@ impl Place {
 // ---- drawing ------------------------------------------------------------------------------
 
 /// A window without a frame that's drawn pixel by pixel, so it can have any shape and see-through edges.
-struct Layer { hwnd: HWND, dc: HDC, picture: HBITMAP, was: HGDIOBJ, rt: ID2D1DCRenderTarget, brush: ID2D1SolidColorBrush }
+pub struct Layer { pub hwnd: HWND, dc: HDC, picture: HBITMAP, was: HGDIOBJ, rt: ID2D1DCRenderTarget, brush: ID2D1SolidColorBrush }
 
 impl Layer {
-    unsafe fn new(factory: &ID2D1Factory, class: PCWSTR, extra: WINDOW_EX_STYLE, owner: HWND, most: (i32, i32)) -> Result<Layer> {
+    pub unsafe fn new(factory: &ID2D1Factory, class: PCWSTR, extra: WINDOW_EX_STYLE, owner: HWND, most: (i32, i32)) -> Result<Layer> {
         let module = GetModuleHandleW(None)?;
         let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: most.0, biHeight: -most.1, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -277,7 +284,7 @@ impl Layer {
         Ok(layer)
     }
 
-    fn draw(&self, size: (i32, i32), fonts: &Fonts, k: f32, f: impl FnOnce(&Pen)) {
+    pub fn draw(&self, size: (i32, i32), fonts: &Fonts, k: f32, f: impl FnOnce(&Pen)) {
         unsafe {
             if self.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: size.0, bottom: size.1 }).is_err() { return; }
             self.rt.BeginDraw();
@@ -288,7 +295,7 @@ impl Layer {
     }
 
     /// Puts the finished picture on screen, in one go with its position and size.
-    fn show(&self, at: (i32, i32), size: (i32, i32), strength: f32) {
+    pub fn show(&self, at: (i32, i32), size: (i32, i32), strength: f32) {
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (strength.clamp(0.0, 1.0) * 255.0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
         unsafe { let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: at.0, y: at.1 }), Some(&SIZE { cx: size.0, cy: size.1 }), self.dc, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA); }
     }
@@ -306,7 +313,7 @@ impl Drop for Layer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Below { Ideas, Wave, Talk, Who, Card }
+enum Below { Ideas, Wave, Talk, Who, Screens, Card }
 
 /// A button's place on the shelf below the text: left, top, width, height.
 type Chip = (f32, f32, f32, f32);
@@ -338,6 +345,9 @@ pub struct Bar {
     said: Option<Said>,
     people: Vec<Person>,         // not empty while you're choosing who to talk to
     others: usize,               // how many more there are than the list shows
+    views: Vec<View>,            // not empty while you're choosing which screens they may look at
+    /// More than one monitor, so there's something to choose.
+    pub arrow: bool,
     card: Option<Card>,
     look: Look,
     mic_since: Instant,
@@ -386,7 +396,7 @@ impl Bar {
             let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("DesklingBar"), w!("Talk to a Deskling"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, plate.hwnd, None, module, None)?;
             // From here on, dropping the bar cleans everything up.
             let now = Instant::now();
-            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, card: None, look: Look::default(), mic_since: now, spot, area,
+            let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, views: Vec::new(), arrow: false, card: None, look: Look::default(), mic_since: now, spot, area,
                                 rows: 1, line: 20, at: (0, 0), press: None, drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: [0.0; LIT],
                                 levels: VecDeque::new(), chips: Vec::new(), laid: None };
             bar.lay();
@@ -416,6 +426,7 @@ impl Bar {
         match self.look.mic {
             _ if self.card.is_some() => Below::Card,
             _ if !self.people.is_empty() => Below::Who,
+            _ if !self.views.is_empty() => Below::Screens,
             Mic::Talking | Mic::Writing => Below::Wave,
             Mic::On if self.said.is_none() => Below::Wave,
             _ if self.said.is_some() => Below::Talk,
@@ -430,14 +441,38 @@ impl Bar {
         self.dirty = true;
         self.laid = None;
     }
+    /// The last step was said, so there's nothing to go on with.
+    pub fn walk_over(&mut self) {
+        if let Some(s) = &mut self.said { s.walk = false; }
+        self.dirty = true;
+        self.laid = None;
+    }
     pub fn show_card(&mut self, card: Option<Card>) {
-        if card != self.card { self.card = card; self.people.clear(); self.dirty = true; self.laid = None; }
+        if card != self.card { self.card = card; self.people.clear(); self.views.clear(); self.dirty = true; self.laid = None; }
     }
     pub fn has_card(&self) -> bool { self.card.is_some() }
     pub fn choosing(&self) -> bool { !self.people.is_empty() }
+    pub fn picking(&self) -> bool { !self.views.is_empty() }
+    /// Opens the list of screens, or closes it again when it's empty.
+    pub fn show_views(&mut self, views: Vec<View>) {
+        if views != self.views { self.views = views; self.people.clear(); self.dirty = true; self.laid = None; }
+    }
+    /// The pointer is on the eye button.
+    pub fn on_eye(&self) -> bool { self.drag.is_none() && self.zone(MOUSE.with(Cell::get)) == Zone::Eye }
+    /// The pointer is on this screen in the list.
+    pub fn on_view(&self) -> Option<usize> { match self.zone(MOUSE.with(Cell::get)) { Zone::Chip(i) if self.below() == Below::Screens => Some(i), _ => None } }
+    /// Goes to the other end of the screen when it's in the way of this.
+    pub fn make_way(&mut self, a: Area) {
+        let ((x, y), (w, h)) = (self.at, self.size());
+        let gap = px(MARGIN);
+        if self.drag.is_some() || a.0 >= x + w + gap || a.2 <= x - gap || a.1 >= y + h + gap || a.3 <= y - gap { return; }
+        self.spot.y = if self.upward() { 0.0 } else { 1.0 };
+        self.glide = Some((self.at, Instant::now()));
+        self.dirty = true;
+    }
     /// Opens the list of people, or closes it again when it's empty.
     pub fn show_people(&mut self, people: Vec<Person>, others: usize) {
-        if people != self.people || others != self.others { self.people = people; self.others = others; self.dirty = true; self.laid = None; }
+        if people != self.people || others != self.others { self.views.clear(); self.people = people; self.others = others; self.dirty = true; self.laid = None; }
     }
 
     /// Works out where the buttons on the shelf go.
@@ -453,6 +488,11 @@ impl Bar {
                 let top = 14.0 * k + self.card_text(c) + if c.progress.is_some() { 20.0 * k } else { 0.0 } + 11.0 * k;
                 flow(&c.buttons.iter().map(|t| wide(t, 34.0)).collect::<Vec<_>>(), 20.0 * k, top, right, 32.0 * k, 9.0 * k)
             }
+            (Below::Screens, _) => (0..self.views.len()).map(|i| (12.0 * k, (34.0 + 48.0 * i as f32) * k, (WIDTH as f32 - 24.0) * k, 44.0 * k)).collect(),
+            (Below::Talk, _) => match &self.said {
+                Some(s) if s.walk && !s.more => flow(&WALK.map(|t| wide(t, 34.0)), 20.0 * k, self.lines(s).last().map_or(33.0 * k, |l| l.1 + l.2) + 12.0 * k, right, 32.0 * k, 9.0 * k),
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         self.laid = Some(below);
@@ -493,6 +533,8 @@ impl Bar {
             (Below::Wave, _) => 60.0 * k,
             (Below::Who, _) => under(if self.others > 0 { 32.0 } else { 14.0 }),
             (Below::Card, _) => under(14.0),
+            (Below::Screens, _) => under(12.0),
+            (Below::Talk, Some(s)) if s.walk && !s.more && !self.chips.is_empty() => under(14.0),
             (_, Some(s)) if !s.lines.is_empty() => {
                 let end = self.lines(s).last().map_or(0.0, |l| l.1 + l.2);
                 end + if s.more { 34.0 } else { 19.0 } * k
@@ -578,6 +620,7 @@ impl Bar {
         for (zone, cx, r) in [(Zone::Close, CLOSE_X, 14.0), (Zone::Send, SEND_X, 20.0), (Zone::Mic, MIC_X, 20.0), (Zone::Eye, EYE_X, 20.0)] {
             if (x - cx * k).abs() <= r * k && (y - top - 28.0 * k).abs() <= r * k { return zone; }
         }
+        if self.arrow && x > ARROW_X * k - 9.0 * k && x <= ARROW_X * k + 10.0 * k && (y - top - 28.0 * k).abs() <= 20.0 * k { return Zone::Arrow; }
         if x >= 6.0 * k && x <= 63.0 * k && (y - top - 28.0 * k).abs() <= 22.0 * k { return Zone::Who; }
         if y <= 13.0 * k && (x - WIDTH as f32 / 2.0 * k).abs() <= 44.0 * k { return Zone::Grip; }
         let y = y - self.shelf_top() as f32;
@@ -620,7 +663,8 @@ impl Bar {
             Zone::Close => Input::Close,
             Zone::Eye => Input::Eye,
             Zone::Who => Input::Who,
-            Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), _ => Input::Idea(i) },
+            Zone::Arrow => Input::Screens,
+            Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), Below::Screens => Input::Screen(i), Below::Talk => if i == 0 { Input::Next } else { Input::Stop }, _ => Input::Idea(i) },
             Zone::Grip | Zone::Nothing => return None,
         })
     }
@@ -679,7 +723,7 @@ impl Bar {
         let since = self.drawn.elapsed();
         let hot = self.zone(MOUSE.with(Cell::get));
         let goals: [f32; LIT] = std::array::from_fn(|i| {
-            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, 3 => hot == Zone::Eye, 4 => hot == Zone::Who, GRIP => hot == Zone::Grip || self.drag.is_some(), i => hot == Zone::Chip(i - 5) };
+            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, 3 => hot == Zone::Eye, 4 => hot == Zone::Who, GRIP => hot == Zone::Grip || self.drag.is_some(), ARROW => hot == Zone::Arrow, i => hot == Zone::Chip(i - 5) };
             f32::from(u8::from(mine))
         });
         let heat = if listening || thinking { 1.0 } else { 0.0 };
@@ -830,6 +874,11 @@ impl Bar {
         let looking = thinking && self.said.as_ref().is_some_and(|s| s.looked);
         p.dot(EYE_X * k, mid, 18.0 * k, if looking { alpha(ACCENT, 0.25) } else { alpha(HOVER, eye) });
         button(EYE_X, icon::EYE, &p.f.icon, if looking { ACCENT_HI } else { mix(MUTED, INK, eye) });
+        if self.arrow {
+            let hot = if self.picking() { 1.0 } else { self.lit[ARROW] };
+            p.fill((ARROW_X - 7.0) * k, mid - 12.0 * k, 15.0 * k, 24.0 * k, 7.0 * k, alpha(HOVER, hot));
+            p.text(if self.picking() { icon::UP } else { icon::DOWN }, &p.f.icon_small, (ARROW_X - 8.5) * k, mid - 9.0 * k, 18.0 * k, 18.0 * k, mix(FAINT, INK, hot));
+        }
         if thinking {
             p.dot(SEND_X * k, mid, 18.0 * k, mix(RAISED, HOVER, send));
             p.fill(SEND_X * k - 5.0 * k, mid - 5.0 * k, 10.0 * k, 10.0 * k, 2.4 * k, INK);
@@ -867,6 +916,21 @@ impl Bar {
                 if self.others > 0 {
                     let y = self.chips.last().map_or(0.0, |c| c.1 + c.3) + 8.0 * k;
                     p.text(&format!("And {} more. Right-click a buddy to talk to that one.", self.others), &p.f.small, 20.0 * k, top + y, w - 40.0 * k, 18.0 * k, FAINT);
+                }
+            }
+            Below::Screens => {
+                p.text("Which screens may they look at?", &p.f.small, 20.0 * k, top + 11.0 * k, w - 40.0 * k, 18.0 * k, FAINT);
+                for (i, (c, v)) in self.chips.iter().zip(&self.views).enumerate() {
+                    let (y, hot) = (top + c.1, self.lit.get(5 + i).copied().unwrap_or(0.0));
+                    p.fill(c.0, y, c.2, c.3, 11.0 * k, mix(mix(CARD, RAISED, 0.25), HOVER, 0.55 * hot));
+                    p.edge(c.0, y, c.2, c.3, 11.0 * k, if v.on { alpha(ACCENT, 0.55) } else { EDGE }, k);
+                    p.text(icon::SCREEN, &p.f.icon, c.0 + 9.0 * k, y, 30.0 * k, c.3, if v.on { ACCENT_HI } else { FAINT });
+                    p.text(&v.name, &p.f.body, c.0 + 46.0 * k, y + 4.0 * k, c.2 - 120.0 * k, 21.0 * k, if v.on { INK } else { MUTED });
+                    p.text(&p.f.short(&v.note, &p.f.small, c.2 - 120.0 * k), &p.f.small, c.0 + 46.0 * k, y + 23.0 * k, c.2 - 110.0 * k, 17.0 * k, FAINT);
+                    let (sw, sh) = (38.0 * k, 21.0 * k);
+                    let (sx, sy) = (c.0 + c.2 - sw - 13.0 * k, y + (c.3 - sh) / 2.0);
+                    if v.on { p.accent(sx, sy, sw, sh, sh / 2.0, hot); } else { p.fill(sx, sy, sw, sh, sh / 2.0, mix(RAISED, HOVER, hot)); p.edge(sx, sy, sw, sh, sh / 2.0, EDGE, k); }
+                    p.dot(sx + if v.on { sw - sh / 2.0 } else { sh / 2.0 }, sy + sh / 2.0, 7.4 * k, if v.on { [1.0; 4] } else { MUTED });
                 }
             }
             Below::Card => {
@@ -933,6 +997,16 @@ impl Bar {
                     }
                     p.text(&l.text, &p.f.body, *x, top + y, w - 20.0 * k - x, h + 2.0, if l.failed { BAD } else { INK });
                 }
+                if said.walk && !said.more {
+                    for (i, (c, name)) in self.chips.iter().zip(WALK).enumerate() {
+                        let (y, hot) = (top + c.1, self.lit[5 + i]);
+                        if i == 0 { p.accent(c.0, y, c.2, c.3, 9.0 * k, hot); } else {
+                            p.fill(c.0, y, c.2, c.3, 9.0 * k, mix(RAISED, HOVER, hot));
+                            p.edge(c.0, y, c.2, c.3, 9.0 * k, EDGE, k);
+                        }
+                        p.text(name, &p.f.note, c.0, y, c.2, c.3 - k, INK);
+                    }
+                }
                 if said.more {
                     let y = spots.last().map_or(46.0 * k, |l| l.1 + l.2 + 18.0 * k);
                     self.dots(p, 24.0 * k, top + y, t);
@@ -952,7 +1026,8 @@ impl Bar {
     }
 }
 
-const EYE_X: f32 = 448.0;
+const EYE_X: f32 = 437.0;
+const ARROW_X: f32 = 462.0;
 const MIC_X: f32 = 490.0;
 const SEND_X: f32 = 532.0;
 const CLOSE_X: f32 = 572.0;

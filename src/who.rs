@@ -95,6 +95,53 @@ pub fn wants_a_look(text: &str) -> bool {
         || has(&[" look at this ", " look at that ", " see this ", " what am i looking at ", " what do you see ", " what can you see ", " guarda questo ", " cosa vedi "])
 }
 
+/// Do they want to be shown where to click? Once, or all the way through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hand { No, Point, Walk }
+
+pub fn wants_a_hand(text: &str) -> Hand {
+    let t = format!(" {} ", words(text).into_iter().map(|w| w.text).collect::<Vec<_>>().join(" "));
+    let has = |list: &[&str]| list.iter().any(|p| t.contains(p));
+    if has(&[" walk me through ", " walk me thru ", " walkthrough ", " guide me ", " step by step ", " show me how to ", " show me how i ", " teach me how to ", " guidami ", " passo passo ", " passo per passo ", " mostrami come ", " paso a paso ", " pas à pas ", " schritt für schritt "]) { return Hand::Walk; }
+    let place = has(&[" where ", " wheres ", " which ", " dove ", " dónde ", " où ", " wo "]);
+    let thing = has(&[" button ", " menu ", " setting ", " settings ", " tab ", " icon ", " option ", " link ", " checkbox ", " click ", " press ", " pulsante ", " impostazioni ", " cliccare ", " clicco ", " botón ", " bouton ", " knopf "]);
+    if (place && thing) || has(&[" what do i click ", " what should i click ", " what do i press ", " what to click ", " show me where ", " point at ", " point to the ", " point me to ", " highlight the ", " highlight it ", " highlight what ", " highlight where ", " cosa clicco ", " cosa devo cliccare "]) { return Hand::Point; }
+    Hand::No
+}
+
+/// A monitor, the way people say it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Which { Left, Right, Middle, Top, Bottom, Main, Other, Number(usize) }
+
+/// Which screen a message is about, if it says so: "my left monitor", "the screen on the right" or "screen 2".
+pub fn which_screen(text: &str) -> Option<Which> {
+    const SCREEN: [&str; 8] = ["screen", "monitor", "display", "schermo", "pantalla", "écran", "bildschirm", "desktop"];
+    let w = words(text);
+    let word = |i: usize| w.get(i).map_or("", |w| w.text.as_str());
+    if !w.iter().any(|w| SCREEN.contains(&w.text.as_str())) { return None; }
+    w.iter().enumerate().find_map(|(i, x)| {
+        let which = match x.text.as_str() {
+            "left" | "sinistra" | "sinistro" | "izquierda" | "linken" | "links" | "gauche" => Which::Left,
+            "right" | "destra" | "destro" | "derecha" | "rechten" | "rechts" | "droite" => Which::Right,
+            "middle" | "center" | "centre" | "centrale" => Which::Middle,
+            "top" | "upper" => Which::Top,
+            "bottom" | "lower" => Which::Bottom,
+            "main" | "primary" | "principale" | "principal" => Which::Main,
+            "other" | "altro" | "otra" | "anderen" | "autre" => Which::Other,
+            "first" | "1st" | "primo" => Which::Number(1),
+            "second" | "2nd" | "secondo" => Which::Number(2),
+            "third" | "3rd" | "terzo" => Which::Number(3),
+            n => { if i > 0 && SCREEN.contains(&word(i - 1)) { if let Ok(n) = n.parse::<usize>() { if (1..=9).contains(&n) { return Some(Which::Number(n)); } } } return None }
+        };
+        // "My left screen", "screen on the right" or "schermo sinistro", but not "what's on my screen right now".
+        let before = SCREEN.contains(&word(i + 1)) || (["one", "hand", "side"].contains(&word(i + 1)));
+        let after = i > 0 && SCREEN.contains(&word(i - 1)) && !["left", "right"].contains(&x.text.as_str());
+        let side = i > 1 && word(i - 1) == "the" && word(i - 2) == "on" && (x.stop || i + 1 == w.len() || ["please", "and", "what", "for"].contains(&word(i + 1)));
+        let side = side || (i > 0 && ["a", "à", "la"].contains(&word(i - 1)) && i + 1 == w.len());
+        (before || after || side).then_some(which)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +179,23 @@ mod tests {
             assert_eq!(spoken_to(text, &n), None, "{text}");
         }
         assert_eq!(spoken_to("hello", &[]), None);
+    }
+
+    #[test]
+    fn asking_for_a_hand_is_noticed() {
+        for text in ["Walk me through changing my wallpaper", "guide me please", "show me how to export this", "explain it step by step", "guidami passo passo"] { assert_eq!(wants_a_hand(text), Hand::Walk, "{text}"); }
+        for text in ["Where do I click to save?", "where's the export button?", "which button makes it bold?", "what should I click", "show me where", "point at the save button", "highlight the settings", "dove devo cliccare?"] { assert_eq!(wants_a_hand(text), Hand::Point, "{text}"); }
+        for text in ["what do you see on my screen?", "where is Paris?", "what's the point to all this?", "do a backflip", "how do I cook rice?", "the highlight of my day", ""] { assert_eq!(wants_a_hand(text), Hand::No, "{text}"); }
+    }
+
+    #[test]
+    fn screens_can_be_named_in_many_ways() {
+        for (text, want) in [
+            ("look at my left screen", Some(Which::Left)), ("what's on the right monitor?", Some(Which::Right)), ("look at the screen on the left", Some(Which::Left)), ("look at my other monitor", Some(Which::Other)),
+            ("check my main screen", Some(Which::Main)), ("look at my second screen", Some(Which::Number(2))), ("what's on screen 2?", Some(Which::Number(2))), ("read monitor one", None), ("cosa vedi sullo schermo sinistro?", Some(Which::Left)),
+            ("look at the screen on the right, please", Some(Which::Right)), ("what do you see on my top screen", Some(Which::Top)),
+            ("what's on my screen right now?", None), ("how much time is left on my screen?", None), ("look at my screen", None), ("turn left", None), ("which button on the right of my screen?", None), ("is there anything else on my screen at 5", None),
+        ] { assert_eq!(which_screen(text), want, "{text}"); }
     }
 
     #[test]

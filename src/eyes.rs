@@ -22,12 +22,16 @@ pub fn target(front: HWND) -> (RECT, String) {
         let c = crate::win::cursor();
         let monitor = if real { MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST) } else { MonitorFromPoint(POINT { x: c.0, y: c.1 }, MONITOR_DEFAULTTONEAREST) };
         let _ = GetMonitorInfoW(monitor, &mut info);
-        let (mut title, mut class) = ([0u16; 160], [0u16; 40]);
-        let (n, m) = if real { (GetWindowTextW(front, &mut title) as usize, GetClassNameW(front, &mut class) as usize) } else { (0, 0) };
-        let desktop = ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&String::from_utf16_lossy(&class[..m]).as_str());
-        let title: String = String::from_utf16_lossy(&title[..n]).chars().filter(|c| !c.is_control() && *c != '"').take(120).collect();
-        (info.rcMonitor, if desktop { String::new() } else { title })
+        (info.rcMonitor, if real { title(front) } else { String::new() })
     }
+}
+
+/// What a window calls itself. The desktop and the taskbar have nothing to say.
+pub fn title(window: HWND) -> String {
+    let (mut title, mut class) = ([0u16; 160], [0u16; 40]);
+    let (n, m) = unsafe { (GetWindowTextW(window, &mut title) as usize, GetClassNameW(window, &mut class) as usize) };
+    if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&String::from_utf16_lossy(&class[..m]).as_str()) { return String::new(); }
+    String::from_utf16_lossy(&title[..n]).chars().filter(|c| !c.is_control() && *c != '"').take(120).collect()
 }
 
 /// Takes the picture on another thread. The short wait lets Windows leave our own bar out of it.

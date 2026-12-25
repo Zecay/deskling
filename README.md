@@ -87,12 +87,20 @@ Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choo
 - **Speak:** press the microphone button or **Ctrl+Alt+Shift+V** and just talk. A short pause sends it, and it keeps listening for your next line.
 - **Pick who:** click the picture on the left to choose one buddy or everyone. Starting with a name works too, like "Pink, come here".
 - **Show them your screen:** press the eye button, or ask "what do you see on my screen?". They ask for permission the first time.
+- **Pick the screen:** the tiny arrow next to the eye chooses which screens they may look at. Asking for "my left screen" or "my other monitor" works too. They never look at a monitor you keep them off, unless you switch it on there.
+- **Ask where to click:** "where do I click to export this?" puts a glowing frame around the button. "Walk me through it" shows you one step at a time. They only point, and you do the clicking. This works best with a strong model, and small ones can point at the wrong thing.
 
 Buddies can also do tricks when you ask, like dancing, drawing a heart or coming over. That list is fixed, so the model can't open apps or change anything on your PC.
 
 ### Use your own account
 
 In **Studio > AI chat**, set **AI runs on** to **My own account** and pick Claude, ChatGPT, Gemini, Groq, OpenRouter or **Other** for any service that works like OpenAI's. Copy your API key, then press **Paste key**. What you say then goes to that company, which may charge you for it. A Claude or ChatGPT subscription usually doesn't include an API key.
+
+### Use your Claude plan
+
+If you have a Claude plan with [Claude Code](https://code.claude.com/docs/en/setup), you don't need a key. Pick **Claude**, set **Connect with** to **My Claude plan**, then press **Open Claude Code**. It opens in its own window. The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. Keep that window open while you chat.
+
+Deskling connects through [channels](https://code.claude.com/docs/en/channels), a Claude Code feature that's still a preview. That's why Claude Code warns that Deskling isn't on its approved list each time. In that window, Claude's tools for files and commands are switched off, so it can only answer your buddies. Chatting counts toward your plan's limits.
 
 ## Hotkeys
 

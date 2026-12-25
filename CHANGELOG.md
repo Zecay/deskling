@@ -8,6 +8,9 @@
 - If Ollama is installed but not open, Deskling offers to open it, then answers what you asked.
 - Talk to one buddy or all of them: click the picture in the talk bar to choose, or start with a name, like "Pink, come here" or "Everyone, dance".
 - Let them look at your screen, only when you ask. It's off until you allow it, takes one picture each time and never saves it.
+- Choose which screens they may look at with the tiny arrow next to the eye button. Hold the pointer on the eye to see an outline around the screen they'd look at, or say "look at my left screen". A monitor you keep them off is private until you switch it on.
+- Ask "where do I click?" and a buddy hops over to the right button with a glowing frame around it. Say "walk me through it" and they show you the next step each time, until you're done.
+- Use your Claude plan instead of an API key: your buddies can talk through your own Claude Code. This uses a Claude Code feature that's still a preview.
 - Connect your own Claude, ChatGPT, Gemini, Groq or OpenRouter account, or any service that works like OpenAI's. Windows stores your key encrypted. If a service is busy or a model was retired, your buddies wait a moment or use another one, and otherwise tell you what's wrong.
 - Ask a buddy to dance, do a backflip, draw a heart, start fireworks or come over, and they do it.
 - Describe your buddies' personality in your own words. Each one remembers your conversation until Deskling closes.

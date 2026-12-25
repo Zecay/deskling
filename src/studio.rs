@@ -20,6 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Se
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::accounts;
+use crate::code;
 use crate::ai::{self, Ai, Can, Pull};
 use crate::net::Endpoint;
 use crate::win;
@@ -29,7 +30,7 @@ use crate::gpu::Color;
 use crate::menu::THEMES;
 use crate::paint::*;
 use crate::screens::{self, Monitor};
-use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_CLOSED, MAX_LINE, MAX_NAME, MAX_PHRASES, MAX_STYLE, PATTERNS, SPEECH_MODES, TRAILS};
+use crate::settings::{self, Settings, Skin, TYPED, GLASSES, HATS, MAX_LINE, MAX_NAME, MAX_PHRASES, MAX_STYLE, PATTERNS, SPEECH_MODES, TRAILS};
 use crate::sprites;
 use crate::wear::{self, Slot, Wardrobe, Wear};
 
@@ -681,7 +682,7 @@ impl Ui<'_> {
 
 #[derive(Default)]
 pub struct Out {
-    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub paste_key: bool, pub remove_key: bool, pub download: bool, pub stop_download: bool, pub wake: bool, pub open: Option<&'static str>,
+    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub paste_key: bool, pub remove_key: bool, pub download: bool, pub stop_download: bool, pub wake: bool, pub open_code: bool, pub open: Option<&'static str>,
     pub import: Option<Slot>, pub delete: Option<(Slot, String)>,
 }
 
@@ -1358,6 +1359,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     }
     let w = s.wish();
     let online = w.online();
+    let coded = w.source == code::SOURCE;
     let name = accounts::name(&w.source);
     let servers: Vec<&ai::Server> = if online { ai.known.account.iter().collect() } else { ai.known.local.iter().collect() };
     let count: usize = servers.iter().map(|a| a.models.len()).sum();
@@ -1366,6 +1368,9 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     let (color, status) = if online {
         if let Some(why) = &ai.account_problem { (BAD, why.clone()) }
         else if let Some(why) = &ai.last_problem { (BAD, why.clone()) }
+        else if coded && picked.is_some() { (GOOD, "Claude Code is connected and answers for your buddies".into()) }
+        else if coded && ai.opened_code.is_some_and(|t| t.elapsed().as_secs() < 300) { (WAIT, "Waiting for Claude Code. Answer its questions in its own window".into()) }
+        else if coded { (WAIT, "Open Claude Code below to connect it".into()) }
         else if let Some((_, m)) = &picked { (GOOD, format!("{name} is connected and answers with {m}")) }
         else if ai.connecting { (WAIT, format!("Connecting to {name}...")) }
         else if w.source == accounts::OTHER && accounts::site(&w.source, &w.address).is_none() { (WAIT, "Type your service's address below".into()) }
@@ -1398,7 +1403,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     if online {
         let ids: Vec<&str> = accounts::PROVIDERS.iter().map(|p| p.id).chain([accounts::OTHER]).collect();
         let names: Vec<&str> = accounts::PROVIDERS.iter().map(|p| p.name).chain(["Other"]).collect();
-        let now = ids.iter().position(|i| *i == w.source).unwrap_or(0) as u8;
+        let now = ids.iter().position(|i| *i == w.source).unwrap_or(0) as u8;       // Claude Code is one of the two ways to use Claude
         let mut pick = now;
         ui.choice("Service", &names, &mut pick);
         if pick != now && mine == 1 { s.ai_source = ids[pick as usize].into(); }
@@ -1408,21 +1413,12 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
             ui.label("Address", y, 34.0);
             if ui.field(x + LABEL * k, y, w - LABEL * k, &mut s.ai_site, "https://example.com/v1", Field::Site, focus, t) { *focus = None; }
         }
-        let y = ui.row(46.0);
-        ui.label("Key", y, 46.0);
-        let tail = ai.tails.get(&w.source);
-        let shown = match tail { Some(t) => format!("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022} {t}"), None if w.source == accounts::OTHER => "None. Some services don't need one".into(), None => "None yet".into() };
-        ui.text(&shown, &ui.f.body, ui.x + LABEL * k, y + 13.0 * k, ui.w - LABEL * k, 22.0 * k, if tail.is_some() { INK } else { MUTED });
-        let page = accounts::provider(&w.source).map(|p| p.keys);
-        let labels: &[&str] = match (tail.is_some(), page) { (true, _) => &["Remove key", "Paste a new key"], (_, Some(_)) => &["Paste key", "Get a key"], _ => &["Paste key"] };
-        match (ui.buttons(labels, tail.is_none()), tail.is_some()) {
-            (Some(0), false) | (Some(1), true) => out.paste_key = true,
-            (Some(0), true) => out.remove_key = true,
-            (Some(_), false) => out.open = page,
-            _ => {}
+        if now == 0 {
+            let mut how = u8::from(coded);
+            ui.choice("Connect with", &["API key", "My Claude plan"], &mut how);
+            if how != u8::from(coded) && pick == now && mine == 1 { s.ai_source = if how == 1 { code::SOURCE } else { "claude" }.into(); }
         }
-        ui.note("Copy your key, then press Paste key. Windows keeps it encrypted for your user account, and it's only ever sent to this service.", MUTED);
-        ui.note(&format!("This runs online: {} gets what you say to your buddies and may charge your account for it.", accounts::company(&w.source)), WAIT);
+        if coded { claude_code(ui, s, ai, out); } else { key_rows(ui, ai, &w, out); }
     }
     ui.end();
 
@@ -1447,7 +1443,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
         }
         ui.end();
     }
-    if count > 0 {
+    if count > 0 && !coded {
         ui.begin("Model");
         // The picked one is always in view.
         let place = servers.iter().flat_map(|a| a.models.iter().map(move |m| (&a.name, &m.id))).position(|m| picked.as_ref().is_some_and(|p| p.0 == *m.0 && p.1 == *m.1)).unwrap_or(0);
@@ -1473,8 +1469,8 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
         }
         if count > most && ui.buttons(&[&format!("Show all {count} models")], false).is_some() { *all_models = true; }
         ui.end();
-        senses(ui, s, ai, &w, out);
     }
+    if count > 0 { senses(ui, s, ai, &w, out); }
     ui.begin("Personality");
     let (x, w) = (ui.x, ui.w);
     let y = ui.row(54.0) + 10.0 * k;
@@ -1493,6 +1489,48 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     ui.para("The AI only gets what you say, your buddies' names and answers, and the personality above. Chats are forgotten when Deskling closes.");
     ui.para("The microphone is only on while its button is red, and recordings are never saved. Pictures of your screen are only taken when you ask, and never saved either.");
     ui.end();
+}
+
+/// The key for a service: adding, showing the end of, and removing it.
+fn key_rows(ui: &mut Ui, ai: &Ai, w: &ai::Wish, out: &mut Out) {
+    let k = ui.k;
+    let y = ui.row(46.0);
+    ui.label("Key", y, 46.0);
+    let tail = ai.tails.get(&w.source);
+    let shown = match tail { Some(t) => format!("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022} {t}"), None if w.source == accounts::OTHER => "None. Some services don't need one".into(), None => "None yet".into() };
+    ui.text(&shown, &ui.f.body, ui.x + LABEL * k, y + 13.0 * k, ui.w - LABEL * k, 22.0 * k, if tail.is_some() { INK } else { MUTED });
+    let page = accounts::provider(&w.source).map(|p| p.keys);
+    let labels: &[&str] = match (tail.is_some(), page) { (true, _) => &["Remove key", "Paste a new key"], (_, Some(_)) => &["Paste key", "Get a key"], _ => &["Paste key"] };
+    match (ui.buttons(labels, tail.is_none()), tail.is_some()) {
+        (Some(0), false) | (Some(1), true) => out.paste_key = true,
+        (Some(0), true) => out.remove_key = true,
+        (Some(_), false) => out.open = page,
+        _ => {}
+    }
+    ui.note("Copy your key, then press Paste key. Windows keeps it encrypted for your user account, and it's only ever sent to this service.", MUTED);
+    ui.note(&format!("This runs online: {} gets what you say to your buddies and may charge your account for it.", accounts::company(&w.source)), WAIT);
+}
+
+/// Using a Claude plan instead of a key, through the Claude Code app.
+fn claude_code(ui: &mut Ui, s: &mut Settings, ai: &Ai, out: &mut Out) {
+    let up = ai.known.account.is_some();
+    let was = s.ai_picks.get(code::SOURCE).and_then(|p| code::MODELS.iter().position(|m| m == p)).unwrap_or(0) as u8;
+    let mut model = was;
+    ui.choice("Model", &["Haiku", "Sonnet", "Opus"], &mut model);
+    if model != was { s.ai_picks.insert(code::SOURCE.into(), code::MODELS[model as usize].into()); }
+    if !ai.has_code {
+        ui.note("This works through Claude Code, a free app from Anthropic. Install it and sign in there with your Claude plan.", MUTED);
+        if ui.buttons(&["Get Claude Code"], true).is_some() { out.open = Some(code::GET); }
+        return;
+    }
+    if ui.buttons(&[if up { "Open it again" } else { "Open Claude Code" }], !up).is_some() { out.open_code = true; }
+    if up { ui.note("Keep its window open while you chat. After picking another model, close it and open it again.", MUTED); }
+    else {
+        ui.note("No key needed. Claude Code opens in its own window, signed in with your plan. Keep that window open while you chat.", MUTED);
+        ui.note("The first time, it may ask you to sign in, if you trust its folder and if Deskling may connect. It also warns every time that Deskling isn't on Anthropic's list, because this part of Claude Code is still a preview.", MUTED);
+    }
+    ui.note("Claude can only answer your buddies in that window. Its tools for files and commands are switched off.", MUTED);
+    ui.note("This runs online: Anthropic gets what you say to your buddies, and it counts toward your plan's limits. Claude Code keeps its own history of the chat on your PC.", WAIT);
 }
 
 /// A status light with a line of text next to it.
@@ -1588,9 +1626,7 @@ fn screen_map(ui: &mut Ui, s: &mut Settings, monitors: &[Monitor], crew: &[Brain
             *warn = None;
             if !yes { s.closed_screens.retain(|c| *c != m.id); ui.changed = true; }
             else if open.len() > 1 {
-                s.closed_screens.push(m.id.clone());
-                let extra = s.closed_screens.len().saturating_sub(MAX_CLOSED);
-                s.closed_screens.drain(..extra);
+                s.close_screen(&m.id);
                 ui.changed = true;
             }
             else { *warn = Some(Instant::now()); }
