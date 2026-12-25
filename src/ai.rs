@@ -291,7 +291,9 @@ pub fn typed_reply(asked: &str, raw: &str, help: &Help) -> Reply {
 
 /// Something on your screen: a number from the list they got, or a rough place in the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Point { Spot(usize), At(f32, f32) }
+pub enum Point { Spot(usize), At(f32, f32),
+    /// A box: left, top, right, bottom. In pixels of the picture, or parts of it.
+    Box { sides: [f32; 4], pixels: bool } }
 
 impl Reply {
     /// The reply as the model should have written it. Remembering it this way keeps the model using tags.
@@ -369,7 +371,7 @@ pub fn read_reply(raw: &str, name: &str) -> Reply {
     Reply { text: line, trick: found, ..Reply::default() }
 }
 
-/// Takes "[point 12]", "[point 40% 75%]" and "[done]" out of an answer.
+/// Takes "[point 12]", "[point 40% 75%]", "[box 120 400 350 460]" and "[done]" out of an answer.
 fn signs(raw: &str) -> (String, Option<Point>, bool) {
     let (mut out, mut rest, mut point, mut done) = (String::new(), raw, None, false);
     while let Some(i) = rest.find('[') {
@@ -378,12 +380,18 @@ fn signs(raw: &str) -> (String, Option<Point>, bool) {
         let low = inside.trim().to_lowercase();
         let numbers: Vec<f32> = low.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|n| n.trim_matches('.').parse().ok()).collect();
         let first = out.trim().is_empty() && rest[..i].trim().is_empty();
-        let pointing = ["point", "click", "number"].iter().any(|w| low.starts_with(w)) || (first && low.chars().all(|c| c.is_ascii_digit()) && !low.is_empty());
+        let boxed = ["box", "highlight", "frame", "mark"].iter().any(|w| low.starts_with(w));
+        let pointing = boxed || ["point", "click", "number"].iter().any(|w| low.starts_with(w)) || (first && low.chars().all(|c| c.is_ascii_digit()) && !low.is_empty());
         out.push_str(&rest[..i]);
         match numbers[..] {
+            [a, b, c, d, ..] if pointing => {
+                let pixels = !low.contains('%') && [a, b, c, d].iter().any(|v| *v > 1.0);
+                let k = if low.contains('%') { 100.0 } else { 1.0 };
+                point.get_or_insert(Point::Box { sides: [a.min(c) / k, b.min(d) / k, a.max(c) / k, b.max(d) / k], pixels });
+            }
             [x, y, ..] if pointing && low.contains('%') => { point.get_or_insert(Point::At((x / 100.0).min(1.0), (y / 100.0).min(1.0))); }
-            [n, ..] if pointing => { point.get_or_insert(Point::Spot(n as usize)); }
-            _ if pointing && low.split_whitespace().count() == 1 => {}
+            [n, ..] if pointing && !boxed => { point.get_or_insert(Point::Spot(n as usize)); }
+            _ if pointing && (boxed && !numbers.is_empty() || low.split_whitespace().count() == 1) => {}
             _ if ["done", "finished", "all done"].contains(&low.as_str()) => done = true,
             _ => out.push_str(&rest[i..i + inside.len() + 2]),
         }
@@ -402,7 +410,10 @@ fn named_in(text: &str, names: &[String]) -> Option<usize> {
 
 /// What they get when you ask where to click.
 #[derive(Clone, Debug, Default)]
-pub struct Help { pub window: String, /** Such as: button "Save". */ pub spots: Vec<String>, pub names: Vec<String>, pub walk: Option<Steps> }
+pub struct Help {
+    /// The picture's size, for models that can say exactly where something is. The others only get to point roughly.
+    pub size: Option<(i32, i32)>,
+    pub window: String, /** Such as: button "Save". */ pub spots: Vec<String>, pub names: Vec<String>, pub walk: Option<Steps> }
 
 /// A walkthrough: what it's for and what was already said.
 #[derive(Clone, Debug, Default)]
@@ -423,11 +434,18 @@ impl Help {
         if self.spots.len() > 3 {
             t += &format!("\n\n(You can point at one thing {place} with a tag at the start of your answer. This is what can be clicked right now:");
             for (i, s) in self.spots.iter().enumerate() { t += &format!("\n{} {s}", i + 1); }
-            t += "\nTo point at number 7, start with [point 7]. Always do that for the thing they should click. If it isn't in the list, don't point, and say in words where to find it.)";
+            t += "\nTo point at number 7, start with [point 7]. Always do that for the thing they should click. ";
+            t += &match self.size { Some(s) => format!("For anything that isn't in the list, such as a piece of text, {})", Self::boxes(s)), None => "If it isn't in the list, don't point, and say in words where to find it.)".into() };
+        } else if let Some(s) = self.size {
+            t += &format!("\n\n(You can put a glowing frame around one thing {place}: {})", Self::boxes(s));
         } else {
             t += &format!("\n\n(You can point at one place {place}. Start your answer with how far it is from the left and from the top of the picture, like [point 40% 75%] for a bit left of the middle and near the bottom. Aim for the middle of the thing they should click. If it isn't in the picture, don't point.)");
         }
         t
+    }
+
+    fn boxes((w, h): (i32, i32)) -> String {
+        format!("start your answer with a box around it, like [box 120 400 350 460]. Those are its left, top, right and bottom edge in pixels, and the picture is {w} wide and {h} high. The frame then really appears on their screen. If it isn't in the picture, don't make a box, and say so.")
     }
 
     /// Checks what they pointed at. Something that isn't there is nothing.
@@ -445,15 +463,29 @@ impl Help {
 #[derive(Clone, Debug)]
 pub struct Message { pub mine: bool, pub text: String }
 
-/// A small picture of the screen, only ever in memory. `front` is the title of the window you were using.
+/// Small pictures of your screens, usually just one, and only ever in memory. `front` is the title of the window you were
+/// using, and `about` says which screens these are.
 #[derive(Clone)]
-pub struct Picture { pub jpeg: Arc<Vec<u8>>, pub front: String }
+pub struct Picture { pub shots: Vec<code::Shot>, pub front: String, pub about: String }
+
+impl Picture {
+    /// The parts of a message, with a name before each picture when there are several.
+    fn parts(&self, text: &str, one: impl Fn(String) -> Value) -> Value {
+        let mut parts = Vec::new();
+        for (name, jpeg) in &self.shots {
+            if self.shots.len() > 1 { parts.push(json!({"type": "text", "text": format!("My {name}:")})); }
+            parts.push(one(base64(jpeg)));
+        }
+        parts.push(json!({"type": "text", "text": text}));
+        json!(parts)
+    }
+}
 
 const SPEECH: &str = "You talk in a small speech bubble, so answer in one or two short sentences, in the same language the user writes in. Plain text only: no lists, no markdown, no emoji.\n\
     You are small but very clever, and you know as much as any good assistant. When they ask a question, always start with the correct answer. Never say you're just a pet.";
 const SEEING: &str = "Say what is really in it, and read the text that matters. If you can't make something out, say so instead of guessing.";
 const BLIND: &str = "You can look at it when they press the eye button next to the text box, or ask you to look at their screen.";
-const HANDS_OFF: &str = "You can't open apps or change anything on the PC.";
+const HANDS_OFF: &str = "You can't open apps, click, or change anything on the PC. But you can highlight something on their screen with a glowing frame, and show them step by step where to click, whenever they ask for that.";
 
 fn about_tricks() -> String {
     let tricks = TRICKS.iter().map(|t| format!("[{}]", t.0)).collect::<Vec<_>>().join(" ");
@@ -479,9 +511,11 @@ fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) ->
 pub fn rules_for_code() -> String {
     format!("You are the voice of Deskling: tiny pixel-art pets living on the user's Windows desktop. They walk on the taskbar and windows.\n\n\
         What the user says to them arrives as a message with a <channel source=\"{}\"> tag. For every message, call the answer tool exactly once, with its question number and what the buddy says. The buddies only hear and do what you pass to that tool, so don't write anything else, and don't do anything else.\n\
-        The user can also type right in this window. Such a message has no tag. It's meant for the buddies just the same, so always call the answer tool for it too: leave out the question number, and pass what they typed as \"asked\". Without that call no buddy says or does anything. If it's about their screen, or about where to click, call the look tool first, also without a question number. Do that again every time they ask where to click, even if you just saw the screen, because each new look tells you how to point at the right place. If it says no, tell them why. Never say you can't do a trick or can't look before you've tried the tool.\n\
+        The user can also type right in this window. Such a message has no tag. It's meant for the buddies just the same, so always call the answer tool for it too: leave out the question number, and pass what they typed as \"asked\". Without that call no buddy says or does anything. If it's about their screen, call the look tool first, also without a question number. If it says no, tell them why.\n\
+        You can highlight things: a glowing frame appears around anything you choose on their screen. When they want something highlighted or pointed out, ask where to click, or want to be walked through something, call the look tool with highlight set to true. It tells you which tag puts the frame in the right place, so start your answer with that tag. Look again every time, even if you just saw the screen. If they don't say what to highlight, pick something nice yourself. For a walkthrough, highlight only the next thing, say that step in one sentence, and ask them to type \"next\" when they did it.\n\
+        If they have several screens, a look shows the one they're using. With screen set to \"both\" or \"left\" it shows the others too. Never say you can't do a trick, can't look, can't see the other screen or can't highlight before you've tried the tool.\n\
         In the tag, \"buddy\" is the name of the one who answers, and \"personality\" is how they are. Without a personality they are warm, playful and a little cheeky. Speak as that buddy.\n\
-        If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} A message with a tag but without picture=\"yes\" has no picture. {BLIND} {HANDS_OFF}\n\n\
+        If the tag has picture=\"yes\", call the look tool with the same question number first. It shows their screen right now, taken because they asked. {SEEING} If the tag has no picture, but what they say is about their screen, the look tool works all the same. Never use it for anything else. {HANDS_OFF}\n\n\
         {SPEECH}\n{}\n\n\
         If asked what you run on, you are Claude, through their own Claude Code.\n", code::NAME, about_tricks())
 }
@@ -538,14 +572,14 @@ fn body_for(dialect: Dialect, model: &str, q: &Ask) -> Value {
     let mut messages: Vec<Value> = q.history.iter().map(|m| json!({"role": role(m), "content": m.text})).collect();
     if dialect == Dialect::Claude {
         let content = match q.picture {
-            Some(p) => json!([{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64(&p.jpeg)}}, {"type": "text", "text": q.text}]),
+            Some(p) => p.parts(&q.text, |data| json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}})),
             None => json!(q.text),
         };
         messages.push(json!({"role": "user", "content": content}));
         return json!({"model": model, "system": q.system, "messages": messages, "max_tokens": ROOMY_TOKENS});
     }
     let content = match q.picture {
-        Some(p) => json!([{"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", base64(&p.jpeg))}}, {"type": "text", "text": q.text}]),
+        Some(p) => p.parts(&q.text, |data| json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{data}")}})),
         None => json!(q.text),
     };
     messages.insert(0, json!({"role": "system", "content": q.system}));
@@ -573,7 +607,7 @@ static WORKED: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 
 fn ask_model(at: &Place, key: Option<&Key>, model: &str, q: &Ask, stop: &AtomicBool) -> Result<String, Trouble> {
     // It remembers the conversation by itself, so it only gets what's new.
-    if *at == Place::Code { return code::ask(&code::Said { text: &q.text, buddy: q.buddy, style: q.style, picture: q.picture.map(|p| p.jpeg.clone()) }, stop); }
+    if *at == Place::Code { return code::ask(&code::Said { text: &q.text, buddy: q.buddy, style: q.style, pictures: q.picture.map(|p| p.shots.clone()).unwrap_or_default() }, stop); }
     let dialect = if let Place::Away(s) = at { s.dialect } else { Dialect::OpenAi };
     let base = body_for(dialect, model, q);
     let (path, limit) = (if dialect == Dialect::Claude { "/messages" } else { "/chat/completions" }, if at.online() { ONLINE_FOR } else { ANSWER_FOR });
@@ -708,7 +742,10 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
         let mut again = false;
         for (i, who) in q.who.iter().enumerate().skip(said.len()) {
             let mut text = q.text.clone();
-            if let Some(p) = &q.picture { if !p.front.is_empty() { text = format!("(The window in front is \"{}\".) {text}", p.front); } }
+            if let Some(p) = &q.picture {
+                if !p.front.is_empty() { text = format!("(The window in front is \"{}\".) {text}", p.front); }
+                if !p.about.is_empty() { text = format!("({}) {text}", p.about); }
+            }
             // Small models like to say they can't, while the buddy is already doing it.
             if q.order.is_some() { text += "\n\n(You're already doing it right now, on the desktop. Just add a few cheerful words to go with it.)"; }
             else if q.crowd > 1 { text += &group_note(q.crowd, &said); }
@@ -739,12 +776,14 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
                 Err(_) => return Ok(()),      // someone already answered, so that will do
                 Ok(raw) => raw,
             };
-            let (raw, point, done) = if q.help.is_some() { signs(&raw) } else { (raw, None, false) };
+            // Claude Code can also take a look by itself, and then it knows how to highlight things too.
+            let itself = q.help.is_none() && q.wish.source == code::SOURCE;
+            let (raw, point, done) = if q.help.is_some() || itself { signs(&raw) } else { (raw, None, false) };
             let mut reply = read_reply(&raw, &who.name);
-            if let Some(h) = &q.help { reply = Reply { point: if done { None } else { h.check(point, &reply.text) }, done, trick: None, ..reply }; }
+            if let Some(h) = &q.help { reply = Reply { point: if done { None } else { h.check(point, &reply.text) }, done, trick: None, ..reply }; } else if itself { reply.point = point; }
             if q.order.is_some() { reply.trick = q.order; }
             if reply.text.is_empty() {
-                if reply.point.is_some() || reply.done { reply.text = if reply.done { "All done!" } else { "Click here!" }.into(); }
+                if reply.point.is_some() || reply.done { reply.text = if reply.done { "All done!" } else { "Right here!" }.into(); }
                 else if reply.trick.is_none() { return Err(Trouble::Refused("it answered with nothing. Try again or pick another model".into())); }
                 if reply.text.is_empty() { reply.text = "♪".into(); }
             }
@@ -1226,18 +1265,24 @@ mod tests {
         assert_eq!(s("[done] You did it!"), ("You did it!".into(), None, true));
         assert_eq!(s("[point] Press [Enter] or list[2]"), ("Press [Enter] or list[2]".into(), None, false));
         assert_eq!(s("no end [point 3"), ("no end [point 3".into(), None, false));
-        let h = Help { spots: ["button \"Save\"", "button \"Save as\"", "button \"OK\"", "tab \"View\""].map(String::from).to_vec(), names: ["Save", "Save as", "OK", "View"].map(String::from).to_vec(), ..Help::default() };
+        assert_eq!(s("[box 120 400 350 460] This title."), ("This title.".into(), Some(Point::Box { sides: [120.0, 400.0, 350.0, 460.0], pixels: true }), false));
+        assert_eq!(s("[Highlight: 50%, 60%, 10%, 20%] It"), ("It".into(), Some(Point::Box { sides: [0.1, 0.2, 0.5, 0.6], pixels: false }), false));
+        assert_eq!(s("[box 12] A [box] of [mark my words]"), ("A  of [mark my words]".into(), None, false));
+        let h = Help { size: None, spots: ["button \"Save\"", "button \"Save as\"", "button \"OK\"", "tab \"View\""].map(String::from).to_vec(), names: ["Save", "Save as", "OK", "View"].map(String::from).to_vec(), ..Help::default() };
         assert_eq!(h.check(Some(Point::Spot(4)), ""), Some(Point::Spot(4)));
         assert_eq!((h.check(Some(Point::Spot(0)), ""), h.check(Some(Point::Spot(5)), "")), (None, None), "not in the list");
         assert_eq!(h.check(None, "Click the \"Save as\" button."), Some(Point::Spot(2)), "the longest name wins");
         assert_eq!(h.check(None, "Now overview it"), None);
         assert!(h.note().contains("\n2 button \"Save as\"") && Help::default().note().contains("[point 40% 75%]"));
+        let exact = Help { size: Some((1536, 864)), ..h.clone() }.note();
+        assert!(exact.contains("[point 7]") && exact.contains("[box 120 400 350 460]") && exact.contains("1536 wide and 864 high"));
+        assert!(Help { size: Some((864, 1536)), ..Help::default() }.note().contains("[box "));
     }
 
     #[test]
     fn a_walkthrough_says_what_was_done_and_comes_back_with_a_place() {
         let (at, rx) = pretend(vec![ok(&said("[point 2] Now click Export.")), ok(&said("[done]"))]);
-        let walk = |said: &[&str]| Help { window: "Notes".into(), spots: vec!["button \"A\"".into(), "button \"Export\"".into(), "tab \"C\"".into(), "tab \"D\"".into()], names: Vec::new(), walk: Some(Steps { goal: "export it".into(), said: said.iter().map(|s| s.to_string()).collect() }) };
+        let walk = |said: &[&str]| Help { size: None, window: "Notes".into(), spots: vec!["button \"A\"".into(), "button \"Export\"".into(), "tab \"C\"".into(), "tab \"D\"".into()], names: Vec::new(), walk: Some(Steps { goal: "export it".into(), said: said.iter().map(|s| s.to_string()).collect() }) };
         let (_, got) = answers(&Question { help: Some(walk(&["Click File."])), ..question("export it") }, known(&at, vec![model("m")]));
         assert_eq!((got[0].1.text.as_str(), got[0].1.point, got[0].1.done), ("Now click Export.", Some(Point::Spot(2)), false));
         let sent = rx.recv().unwrap().1["messages"][1]["content"].as_str().unwrap().to_string();
@@ -1431,7 +1476,7 @@ mod tests {
     #[test]
     fn a_picture_goes_to_a_model_that_can_see() {
         let (at, rx) = pretend(vec![ok(&said("A game!"))]);
-        let q = Question { picture: Some(Picture { jpeg: Arc::new(b"foo".to_vec()), front: "Notepad".into() }), ..question("what's this?") };
+        let q = Question { picture: Some(Picture { shots: vec![("screen".into(), Arc::new(b"foo".to_vec()))], front: "Notepad".into(), about: String::new() }), ..question("what's this?") };
         let (r, _) = answers(&q, known(&at, vec![able("blind", false, false), able("eyes", true, false)]));
         assert_eq!(r, Ok(()));
         let sent = rx.recv().unwrap().1;
@@ -1443,7 +1488,7 @@ mod tests {
 
     #[test]
     fn claude_is_asked_in_its_own_words() {
-        let picture = Picture { jpeg: Arc::new(b"foo".to_vec()), front: String::new() };
+        let picture = Picture { shots: vec![("screen".into(), Arc::new(b"foo".to_vec()))], front: String::new(), about: String::new() };
         let history = [Message { mine: false, text: "a".into() }, Message { mine: true, text: "b".into() }];
         let v = body_for(Dialect::Claude, "claude-opus-5-6", &Ask { system: "be nice".into(), history: &history, text: "c".into(), picture: Some(&picture), buddy: "", style: "" });
         assert_eq!((v["system"].as_str(), v["max_tokens"].as_u64(), v["messages"].as_array().unwrap().len()), (Some("be nice"), Some(4000), 3));

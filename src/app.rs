@@ -438,7 +438,7 @@ impl App {
         for bar in list.iter().filter(|p| p.kind == Kind::Taskbar) { for b in &mut self.crew.brains { b.lift(*bar); } }
         self.platforms = list;
         if let Some(st) = &self.studio { st.raise(); }   // only while it's the active window
-        if let Some(b) = &self.bar { b.raise(); }
+        if let Some(b) = &mut self.bar { b.keep_in(win::work_area_at); b.raise(); }
         for b in &mut self.crew.brains {
             if let Some(p) = b.plat {
                 if matches!(p.kind, Kind::Window | Kind::Taskbar) {
@@ -1165,8 +1165,6 @@ impl App {
         if hide == self.hidden { return; }
         if hide {
             self.close_menu();
-            self.close_bar(false);
-            self.ai.cancel();
             self.end_select(false);
             if let Some(v) = &self.voice { v.stop(); }
         }
@@ -1192,10 +1190,7 @@ impl App {
         self.close_menu();
         self.end_select(true);
         self.unmark();
-        if let Some(b) = &mut self.bar {
-            let c = win::cursor();
-            b.moved_monitor(win::work_area_at(c.0, c.1));
-        }
+        if let Some(b) = &mut self.bar { b.moved_monitor(win::work_area_at); }
         if let Some(s) = &mut self.screen {
             unsafe { let _ = SetWindowPos(s.overlay, HWND_TOPMOST, b.0, b.1, b.2 - b.0, b.3 - b.1, SWP_NOACTIVATE); }
             s.scene.set_bounds(b);

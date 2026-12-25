@@ -456,6 +456,8 @@ impl Bar {
         self.laid = None;
         self.let_go();
     }
+    /// They took a picture after all, to answer what's being asked right now.
+    pub fn looked(&mut self) { if let Some(s) = self.said.as_mut().filter(|s| s.more) { s.looked = true; self.dirty = true; self.laid = None; } }
     pub fn show_card(&mut self, card: Option<Card>) {
         if card == self.card { return; }
         // A download that counts up is still the same card.
@@ -699,7 +701,32 @@ impl Bar {
         for h in [self.glow.hwnd, self.plate.hwnd, self.hwnd] { unsafe { let _ = SetWindowDisplayAffinity(h, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }); } }
     }
 
-    pub fn moved_monitor(&mut self, area: Area) {
+    /// Steps out of the way while something fills the screen, and comes back just as it was.
+    pub fn tuck(&mut self, away: bool) {
+        self.focused = false;
+        if away { self.press = None; if self.drag.take().is_some() { self.glide = None; self.settle(); self.dirty = true; } }
+        for h in [self.glow.hwnd, self.plate.hwnd, self.hwnd] { unsafe { let _ = ShowWindow(h, if away { SW_HIDE } else { SW_SHOWNOACTIVATE }); } }
+        if !away { self.raise(); }
+    }
+
+    /// The middle of its text line, which decides what monitor it's on.
+    fn middle(&self) -> (i32, i32) { (self.at.0 + px(WIDTH) / 2, self.at.1 + self.row_top() + px(ROW) / 2) }
+
+    /// The taskbar moved or the screen got another size, so it goes back to where all of it can be seen.
+    pub fn keep_in(&mut self, area_at: impl Fn(i32, i32) -> Area) {
+        if self.drag.is_some() || self.glide.is_some() { return; }
+        let (x, y) = self.middle();
+        let area = area_at(x, y);
+        if area == self.area { return; }
+        self.area = area;
+        self.glide = Some((self.at, Instant::now()));
+        self.dirty = true;
+    }
+
+    /// The monitors changed. It stays on its own one, or goes to the closest one that's left.
+    pub fn moved_monitor(&mut self, area_at: impl Fn(i32, i32) -> Area) {
+        let (x, y) = self.middle();
+        let area = area_at(x, y);
         self.area = area;
         self.press = None;
         self.drag = None;
@@ -946,7 +973,7 @@ impl Bar {
                 }
             }
             Below::Screens => {
-                p.text("Which screens may they look at?", &p.f.small, 20.0 * k, top + 11.0 * k, w - 40.0 * k, 18.0 * k, FAINT);
+                p.text("Which screens may they look at? Say \"both screens\" to show them more than one.", &p.f.small, 20.0 * k, top + 11.0 * k, w - 40.0 * k, 18.0 * k, FAINT);
                 for (i, (c, v)) in self.chips.iter().zip(&self.views).enumerate() {
                     let (y, hot) = (top + c.1, self.lit.get(5 + i).copied().unwrap_or(0.0));
                     p.fill(c.0, y, c.2, c.3, 11.0 * k, mix(mix(CARD, RAISED, 0.25), HOVER, 0.55 * hot));

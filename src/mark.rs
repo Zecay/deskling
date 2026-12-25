@@ -65,6 +65,9 @@ impl Mark {
         self.paint();
     }
 
+    /// Out of sight while something fills the screen.
+    pub fn tuck(&self, away: bool) { unsafe { let _ = ShowWindow(self.layer.hwnd, if away { SW_HIDE } else { SW_SHOWNOACTIVATE }); } }
+
     /// The window it belongs to moved.
     pub fn shift(&mut self, dx: i32, dy: i32) {
         self.area = (self.area.0 + dx, self.area.1 + dy, self.area.2 + dx, self.area.3 + dy);

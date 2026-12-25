@@ -40,11 +40,16 @@ const MAX_LINE: u64 = 256 * 1024;
 // ---- the app's side -------------------------------------------------------------------------
 
 /// A question, and the window it went to.
-struct Open { tell: Sender<String>, picture: Option<Arc<Vec<u8>>>, line: u64 }
+struct Open { tell: Sender<String>, text: String, pictures: Vec<Shot>, line: u64 }
+
+/// A picture, and what the screen on it is called.
+pub type Shot = (String, Arc<Vec<u8>>);
 
 /// Something Claude does because of what you typed in its own window, so there's no question of ours that it belongs to.
 #[derive(Debug, PartialEq)]
-pub enum Typed { Say { asked: String, text: String }, Look { asked: String, back: Back } }
+pub enum Typed { Say { asked: String, text: String },
+    /// `screen` is the one Claude wants to see, if it said so. `show` means they want something highlighted.
+    Look { asked: String, screen: String, show: bool, back: Back } }
 
 /// Which call is waiting for the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,10 +106,18 @@ pub fn hidden(away: bool) {
     if away { while let Some(t) = typed() { if let Typed::Look { back, .. } = t { show(back, Err(NOBODY)); } } }
 }
 
-/// Hands over the picture it asked for, or says why there is none.
-pub fn show(back: Back, picture: Result<(&str, &[u8]), &str>) {
-    let mut reply = match picture {
-        Ok((about, p)) => json!({"ok": true, "msg": about, "picture": base64(p)}),
+/// The first one has its own place, because a window that was opened by an older version only knows that one.
+fn with_pictures(about: &str, p: &[Shot]) -> Value {
+    let mut reply = json!({"ok": true, "msg": about});
+    if let Some((_, first)) = p.first() { reply["picture"] = json!(base64(first)); }
+    if p.len() > 1 { reply["names"] = json!(p.iter().map(|s| &s.0).collect::<Vec<_>>()); reply["more"] = json!(p[1..].iter().map(|s| base64(&s.1)).collect::<Vec<_>>()); }
+    reply
+}
+
+/// Hands over the pictures it asked for, or says why there are none.
+pub fn show(back: Back, pictures: Result<(&str, &[Shot]), &str>) {
+    let mut reply = match pictures {
+        Ok((about, p)) => with_pictures(about, p),
         Err(why) => json!({"ok": false, "msg": why}),
     };
     reply["reply"] = json!(back.call);
@@ -112,7 +125,7 @@ pub fn show(back: Back, picture: Result<(&str, &[u8]), &str>) {
 }
 
 /// What's said to a buddy, on its way to Claude Code.
-pub struct Said<'a> { pub text: &'a str, pub buddy: &'a str, pub style: &'a str, pub picture: Option<Arc<Vec<u8>>> }
+pub struct Said<'a> { pub text: &'a str, pub buddy: &'a str, pub style: &'a str, pub pictures: Vec<Shot> }
 
 /// These end up inside a tag, so nothing in them may close it.
 fn plain(t: &str) -> String { t.chars().filter(|c| !c.is_control() && !"<>&\"".contains(*c)).collect::<String>().trim().to_string() }
@@ -126,10 +139,10 @@ pub fn ask(s: &Said, stop: &AtomicBool) -> Result<String, Trouble> {
         let id = h.next.to_string();
         let mut meta = json!({"question": id, "buddy": plain(s.buddy)});
         if !s.style.trim().is_empty() { meta["personality"] = json!(plain(s.style)); }
-        if s.picture.is_some() { meta["picture"] = json!("yes"); }
+        if !s.pictures.is_empty() { meta["picture"] = json!("yes"); }
         let (line, window) = h.lines.last()?;
         window.send(json!({"ask": {"content": s.text, "meta": meta}}).to_string()).ok()?;
-        h.asked.insert(id.clone(), Open { tell, picture: s.picture.clone(), line: *line });
+        h.asked.insert(id.clone(), Open { tell, text: s.text.chars().take(1000).collect(), pictures: s.pictures.clone(), line: *line });
         Some(id)
     }).ok_or(Trouble::Unreachable)?;
     let began = Instant::now();
@@ -153,10 +166,9 @@ fn called(h: &mut Hub, mine: u64, call: &Value, away: bool) -> Option<Value> {
     let late = json!({"ok": false, "msg": "They're no longer waiting for that question. If they typed this right in this window, call the tool again without a question number."});
     let Some(open) = h.asked.get(&id) else { return Some(late) };
     Some(match call["what"].as_str() {
-        Some("look") => match &open.picture {
-            Some(p) => json!({"ok": true, "msg": "Their screen right now", "picture": base64(p)}),
-            None => json!({"ok": false, "msg": "There's no picture with this message."}),
-        },
+        Some("look") if !open.pictures.is_empty() && call["screen"].as_str().map_or(true, |s| s.trim().is_empty()) => with_pictures("Their screen right now", &open.pictures),
+        // It understood better than we did that this is about the screen, or it wants to see another one.
+        Some("look") => { let mut mine_too = call.clone(); mine_too["asked"] = json!(open.text); return if away { Some(json!({"ok": false, "msg": NOBODY})) } else { typed_there(h, mine, &mine_too) }; }
         Some("answer") => {
             let text: String = call["text"].as_str().unwrap_or("").chars().take(4000).collect();
             if open.tell.send(text).is_err() { return Some(late); }
@@ -173,7 +185,7 @@ fn typed_there(h: &mut Hub, mine: u64, call: &Value) -> Option<Value> {
     let short = |v: &Value, most| v.as_str().unwrap_or("").chars().take(most).collect::<String>().trim().to_string();
     let asked = short(&call["asked"], 1000);
     match (call["what"].as_str(), call["call"].as_u64()) {
-        (Some("look"), Some(n)) => { h.typed.push_back(Typed::Look { asked, back: Back { line: mine, call: n } }); None }
+        (Some("look"), Some(n)) => { h.typed.push_back(Typed::Look { asked, screen: short(&call["screen"], 30), show: call["highlight"] == true || call["highlight"] == "true", back: Back { line: mine, call: n } }); None }
         (Some("answer"), _) => {
             let text = short(&call["text"], 4000);
             if text.is_empty() { return Some(json!({"ok": false, "msg": "There's nothing to say in it."})); }
@@ -322,7 +334,7 @@ impl Link {
         const SHUT: &str = "Deskling isn't open right now.";
         let (tell, done) = channel();
         if let Ok(mut w) = self.waiting.lock() { w.insert(number, tell); }
-        let message = json!({"call": number, "what": what, "question": args["question"], "text": args["text"], "asked": args["asked"]});
+        let message = json!({"call": number, "what": what, "question": args["question"], "text": args["text"], "asked": args["asked"], "screen": args["screen"], "highlight": args["highlight"]});
         let sent = self.line.lock().ok().and_then(|mut l| l.as_mut()?.write_all(format!("{message}\n").as_bytes()).ok()).is_some();
         let answer = if !sent { Err(SHUT) } else {
             done.recv_timeout(ANSWER_IN).map_err(|e| if e == RecvTimeoutError::Timeout { "Deskling is busy and didn't answer. Try again in a moment." } else { SHUT })
@@ -338,8 +350,10 @@ fn tools() -> Value {
     json!([
         {"name": "answer", "description": "Says this out loud as the buddy, in its speech bubble. Use it exactly once for every message.",
          "inputSchema": {"type": "object", "properties": {"question": question, "text": {"type": "string", "description": "What the buddy says, starting with a [tag] if there is one"}, "asked": asked}, "required": ["text"]}},
-        {"name": "look", "description": "The picture of the user's screen that came with a message that has picture=\"yes\". Without a question number it takes a new one. Only do that when what they just typed in this window asks about their screen.",
-         "inputSchema": {"type": "object", "properties": {"question": question, "asked": asked}}},
+        {"name": "look", "description": "Shows you the user's screen as it is right now, and tells you how to highlight things on it. Only use it when what they just said or typed is about their screen.",
+         "inputSchema": {"type": "object", "properties": {"question": question, "asked": asked,
+             "screen": {"type": "string", "description": "Only if they have several and mean a certain one: \"left\", \"right\", \"other\", a number, or \"both\" to see all of them at once"},
+             "highlight": {"type": "boolean", "description": "true if they want something highlighted, pointed at or explained step by step, or ask where to click. You then also get a list of the buttons"}}}},
     ])
 }
 
@@ -373,7 +387,11 @@ pub fn main(port: u16) {
                 let what = msg["params"]["name"].as_str().unwrap_or("");
                 let r = link.call(number, what, &msg["params"]["arguments"]).unwrap_or_else(|why| json!({"ok": false, "msg": why}));
                 let mut content = vec![json!({"type": "text", "text": r["msg"]})];
-                if let Some(p) = r["picture"].as_str() { content.push(json!({"type": "image", "data": p, "mimeType": "image/jpeg"})); }
+                let names = r["names"].as_array().cloned().unwrap_or_default();
+                for (i, p) in r["picture"].as_str().into_iter().chain(r["more"].as_array().into_iter().flatten().filter_map(Value::as_str)).enumerate() {
+                    if let Some(n) = names.get(i).and_then(Value::as_str) { content.push(json!({"type": "text", "text": format!("Their {n}:")})); }
+                    content.push(json!({"type": "image", "data": p, "mimeType": "image/jpeg"}));
+                }
                 json!({"content": content, "isError": r["ok"] != true})
             }
             _ => { say(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {method}")}})); continue }
@@ -405,7 +423,7 @@ mod tests {
         };
         let connected = || line().is_some();
         let go = AtomicBool::new(false);
-        let said = |picture: bool| Said { text: "hi <there>", buddy: "Bean \"the\" <best>", style: "", picture: picture.then(|| Arc::new(vec![1, 2, 3])) };
+        let said = |picture: bool| Said { text: "hi <there>", buddy: "Bean \"the\" <best>", style: "", pictures: if picture { vec![("left screen".into(), Arc::new(vec![1, 2, 3]))] } else { Vec::new() } };
         for wrong in ["", "wrong"] { assert!(!dial(wrong).2, "{wrong}"); }
         assert_eq!((connected(), ask(&said(false), &go)), (false, Err(Trouble::Unreachable)));
 
@@ -423,14 +441,15 @@ mod tests {
             send(json!({"call": 3, "what": "answer", "question": id, "text": "[wave] Hello!"}));
             let done = next();
             // Typed in its own window: no question number, and the picture comes from the app.
-            send(json!({"call": 4, "what": "look", "asked": "what's on my screen"}));
+            send(json!({"call": 4, "what": "look", "asked": "what's on my screen", "screen": "both", "highlight": true}));
             let mine = loop { if let Some(t) = typed() { break t; } std::thread::sleep(Duration::from_millis(5)); };
-            let Typed::Look { asked, back } = mine else { panic!("{mine:?}") };
-            assert_eq!((asked.as_str(), back.call), ("what's on my screen", 4));
+            let Typed::Look { asked, screen, show: wants, back } = mine else { panic!("{mine:?}") };
+            assert_eq!((asked.as_str(), screen.as_str(), wants, back.call), ("what's on my screen", "both", true, 4));
             show(Back { line: back.line + 1, ..back }, Err("for another window"));
-            show(back, Ok(("Their left screen", &[1, 2, 3])));
+            show(back, Ok(("Both screens", &[("left screen".into(), Arc::new(vec![1, 2, 3])), ("right screen".into(), Arc::new(vec![4]))])));
             let seen = next();
-            assert_eq!((seen["picture"].as_str(), seen["msg"].as_str(), seen["reply"].as_u64()), (Some("AQID"), Some("Their left screen"), Some(4)));
+            assert_eq!((seen["picture"].as_str(), seen["msg"].as_str(), seen["reply"].as_u64()), (Some("AQID"), Some("Both screens"), Some(4)));
+            assert_eq!((&seen["names"], &seen["more"]), (&json!(["left screen", "right screen"]), &json!(["BA=="])));
             send(json!({"call": 5, "what": "answer", "question": "", "asked": "dance", "text": " [dance] Watch this! "}));
             assert_eq!(next()["ok"], true);
             assert_eq!(typed(), Some(Typed::Say { asked: "dance".into(), text: "[dance] Watch this!".into() }));
@@ -453,7 +472,7 @@ mod tests {
         let ((mut c1, mut r1, _), first) = (dial("right"), line());
         let ((c2, mut r2, _), second) = (dial("right"), line());
         assert!(first.is_some() && second > first);
-        let asking = std::thread::spawn(|| ask(&Said { text: "both?", buddy: "Bean", style: "", picture: None }, &AtomicBool::new(false)));
+        let asking = std::thread::spawn(|| ask(&Said { text: "both?", buddy: "Bean", style: "", pictures: Vec::new() }, &AtomicBool::new(false)));
         let read = |r: &mut BufReader<TcpStream>| { let mut t = String::new(); r.read_line(&mut t).unwrap(); serde_json::from_str::<Value>(&t).unwrap() };
         let id = read(&mut r2)["ask"]["meta"]["question"].as_str().unwrap().to_string();
         c1.write_all(b"{\"call\":1,\"what\":\"answer\",\"asked\":\"hi\",\"text\":\"From the old one\"}\n").unwrap();
@@ -481,6 +500,18 @@ mod tests {
         }
         assert!(h.typed.is_empty());
         assert!(called(&mut h, 1, &json!({"call": 3, "what": "look", "asked": "look"}), false).is_none() && h.typed.len() == 1);
+    }
+
+    #[test]
+    fn it_may_look_for_itself_when_a_question_turns_out_to_be_about_the_screen() {
+        let (tell, _done) = channel();
+        let mut h = Hub { key: "k".into(), lines: Vec::new(), next: 0, asked: HashMap::new(), typed: VecDeque::new() };
+        h.asked.insert("7".into(), Open { tell, text: "and the other one?".into(), pictures: vec![("left screen".into(), Arc::new(vec![1]))], line: 1 });
+        assert_eq!(called(&mut h, 1, &json!({"call": 1, "what": "look", "question": "7"}), false).unwrap()["picture"], "AQ==");
+        assert!(called(&mut h, 1, &json!({"call": 2, "what": "look", "question": "7", "screen": "right"}), false).is_none());
+        assert_eq!(h.typed.pop_front(), Some(Typed::Look { asked: "and the other one?".into(), screen: "right".into(), show: false, back: Back { line: 1, call: 2 } }));
+        assert_eq!(called(&mut h, 1, &json!({"call": 3, "what": "look", "question": "7", "screen": "right"}), true).unwrap()["msg"], NOBODY);
+        assert_eq!(called(&mut h, 1, &json!({"call": 4, "what": "answer", "question": "7", "text": "Got it"}), false).unwrap()["ok"], true, "it can still answer");
     }
 
     #[test]

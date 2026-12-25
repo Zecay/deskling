@@ -12,7 +12,7 @@ use crate::eyes;
 use crate::gpu::Color;
 use crate::mark::{Mark, What};
 use crate::spots::{self, Spot};
-use crate::who::{self, Hand, To};
+use crate::who::{self, Hand, To, Which};
 
 /// The microphone switches itself off after this long without a word.
 const GIVE_UP: f64 = 20.0;
@@ -26,6 +26,8 @@ const MARKED: f64 = 25.0;
 /// After a click, the app needs a moment to show what's next.
 const AFTER_CLICK: f64 = 1.2;
 const MOST_STEPS: usize = 40;
+/// More pictures than this at once would only make it slow.
+const MOST_SCREENS: usize = 4;
 
 /// What the user was about to do when something was missing.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +38,7 @@ pub(super) enum Wanted { Listen, Look(String), Ask(String), Walk(String) }
 pub(super) enum Notice { NeedsModel, NeedsOllama, OpenOllama, Opening, StayedShut, Loading, MicBlocked, NoMic, MayHear, MayLook, MayWalk, OpenCode, OpeningCode, GetCode }
 
 /// A picture of the screen that's being taken, and the question that goes with it.
-pub(super) struct Shot { text: String, sight: Sight, done: Receiver<Option<Vec<u8>>>, jpeg: Option<Vec<u8>>, search: Option<Receiver<Vec<Spot>>>, spots: Vec<Spot>, since: Instant }
+pub(super) struct Shot { text: String, sight: Sight, done: Receiver<Option<Vec<Vec<u8>>>>, jpeg: Option<Vec<Vec<u8>>>, search: Option<Receiver<Vec<Spot>>>, spots: Vec<Spot>, since: Instant }
 
 impl Shot {
     /// Whether the picture worked, once it's there together with the list of buttons.
@@ -55,8 +57,15 @@ impl Shot {
     }
 }
 
-/// The monitor they look at, and the window in front there.
-pub(super) struct Sight { area: RECT, window: HWND, front: String }
+/// The monitors they look at, and the window in front there. Pointing at something is always about `area`, the first one.
+pub(super) struct Sight { area: RECT, window: HWND, front: String, shots: Vec<(String, RECT)>, about: String }
+
+impl Sight {
+    /// The finished pictures with their names.
+    fn pictures(&self, jpegs: Vec<Vec<u8>>) -> Vec<code::Shot> { self.shots.iter().map(|s| s.0.clone()).zip(jpegs.into_iter().map(Arc::new)).collect() }
+    /// How large the first picture is.
+    fn size(&self) -> (i32, i32) { eyes::fit(self.area.right - self.area.left, self.area.bottom - self.area.top) }
+}
 
 /// Showing you how to do something, one step at a time.
 pub(super) struct Walk { goal: String, said: Vec<String>, again: Option<f64> }
@@ -83,11 +92,11 @@ pub(super) struct Talk {
     resume: bool,                    // carry on with it once it's clear which models there are
     walk: Option<Walk>,
     aim: Option<Aim>,
-    glance: Option<(Shot, code::Back, String)>,  // a picture for Claude Code's own window, and what it shows
-    help: Help,                                  // what could be pointed at in there
+    glance: Option<(Shot, code::Back)>,          // a picture that Claude Code asked for
+    help: Option<Help>,                          // what could be pointed at in there
     seen: Option<(Vec<Spot>, RECT, isize)>,      // what could be clicked in the last picture, and where that was
-    peek: Option<(usize, bool, Mark)>,           // the frame around the screen they'd look at
-    over: Option<(usize, f64)>,                  // the pointer has been on its button since then
+    peek: Vec<(usize, bool, Mark)>,              // the frames around the screens they'd look at
+    over: Option<(Vec<usize>, f64)>,                  // the pointer has been on its button since then
     held: bool,                                  // the mouse button was down
 }
 
@@ -177,7 +186,7 @@ impl App {
         self.talk.after = None;
         self.talk.shot = None;
         self.end_walk();
-        self.talk.peek = None;
+        self.talk.peek.clear();
         for b in &mut self.crew.brains { b.listening = false; }
         drop(b);
         if give_focus_back && ours && !self.talk.before.0.is_null() { unsafe { let _ = SetForegroundWindow(self.talk.before); } }
@@ -200,17 +209,26 @@ impl App {
         for b in self.crew.brains.iter_mut().filter(|b| b.listening) { let _ = b.act("idle"); }
     }
 
-    /// Everyone is hidden or back again.
+    /// Everyone is hidden or back again. The talk bar goes with them and comes back just as it was, because it's often only
+    /// for a moment: the screenshot tool fills the screen too. An answer that arrives meanwhile is said afterwards.
     pub(super) fn talk_hidden(&mut self, away: bool) {
         code::hidden(away);
-        if away { if let Some((_, back, _)) = self.talk.glance.take() { code::show(back, Err("Their buddies were hidden just now, so there's no picture.")); } }
-        self.unmark();
+        if away {
+            if let Some((_, back)) = self.talk.glance.take() {
+                if let Some(b) = &self.bar { b.hide_from_pictures(false); }
+                code::show(back, Err("Their buddies were hidden just now, so there's no picture."));
+            }
+            self.deafen();
+            self.talk.peek.clear();
+        }
+        if let Some(a) = &self.talk.aim { a.mark.tuck(away); }
+        if let Some(b) = &mut self.bar { b.tuck(away); }
     }
 
     /// The monitors changed or everyone left, so nothing on the screen can be pointed at anymore.
     pub(super) fn unmark(&mut self) {
         self.talk.aim = None;
-        self.talk.peek = None;
+        self.talk.peek.clear();
         self.talk.seen = None;
     }
 
@@ -239,7 +257,7 @@ impl App {
         let hand = if ai::asked_for(called.as_ref().map_or(text.as_str(), |c| c.1.as_str())).is_some() { Hand::No } else { who::wants_a_hand(&text) };
         let mut sight = None;
         if look || hand != Hand::No || who::wants_a_look(&text) {
-            match self.sight(&text) {
+            match self.sight(who::which_screen(&text), hand != Hand::No) {
                 Ok(s) => sight = Some(s),
                 Err(why) => { self.refuse(text, why); return; }
             }
@@ -248,6 +266,8 @@ impl App {
         self.attend();
         self.show_card(None);
         self.talk.aim = None;
+        self.talk.seen = None;
+        self.talk.help = None;
         self.wait_for(Said { asked: text.clone(), looked: sight.is_some(), more: true, ..Said::default() });
         match sight {
             Some(s) => self.take(s, text, hand != Hand::No),
@@ -267,11 +287,11 @@ impl App {
 
     /// Takes a picture, and finds what can be clicked if you want to be shown something.
     fn take(&mut self, sight: Sight, text: String, help: bool) {
-        self.talk.peek = None;
+        self.talk.peek.clear();
         self.talk.aim = None;
         if let Some(b) = &self.bar { b.hide_from_pictures(true); }
         let search = help.then(|| spots::find(sight.window, sight.area, &text));
-        self.talk.shot = Some(Shot { text, done: eyes::look(sight.area), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() });
+        self.talk.shot = Some(Shot { text, done: eyes::look(sight.shots.iter().map(|s| s.1).collect()), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() });
     }
 
     /// They have an answer of their own, without asking a model.
@@ -309,23 +329,59 @@ impl App {
 
     // ---- looking at the screen --------------------------------------------------------------
 
-    /// The monitor this is about: the one you name, or else the one you're working on.
-    fn place(&self, text: &str) -> Option<usize> {
+    /// The monitor you're working on.
+    fn here(&self) -> usize {
         let r = eyes::target(self.talk.before).0;
-        let now = self.monitors.iter().position(|m| m.area == (r.left, r.top, r.right, r.bottom)).unwrap_or(0);
-        match who::which_screen(text) { Some(w) if self.monitors.len() > 1 => screens::find(&self.monitors, w, now), _ => Some(now) }
+        self.monitors.iter().position(|m| m.area == (r.left, r.top, r.right, r.bottom)).unwrap_or(0)
+    }
+
+    /// The monitors this is about: the one you name, all of them, or else the one you're working on.
+    fn places(&self, which: Option<Which>) -> Vec<usize> {
+        let now = self.here();
+        match which {
+            Some(Which::All) => {
+                let open: Vec<usize> = (0..self.monitors.len()).filter(|i| self.settings.may_see(&self.monitors[*i].id)).take(MOST_SCREENS).collect();
+                if open.is_empty() { vec![now] } else { open }
+            }
+            Some(w) if self.monitors.len() > 1 => screens::find(&self.monitors, w, now).into_iter().collect(),
+            _ => vec![now],
+        }
     }
 
     /// Where they'd look, or why they may not. Nobody ever takes a picture of a screen that's switched off for them.
-    fn sight(&self, text: &str) -> Result<Sight, String> {
-        let place = self.place(text).ok_or_else(|| format!("I can't find that screen. You have {}.", self.monitors.len()))?;
+    /// `one` is for pointing at something, which only works on one screen at a time.
+    fn sight(&self, which: Option<Which>, one: bool) -> Result<Sight, String> {
+        let mut places = self.places(which);
+        if one && places.len() > 1 { let now = self.here(); places = vec![if places.contains(&now) { now } else { places[0] }]; }
+        let Some(first) = places.first() else { return Err(format!("I can't find that screen. You have {}.", self.monitors.len())) };
+        if let Some(m) = self.monitors.get(*first) {
+            if !self.settings.may_see(&m.id) { return Err(format!("I'm not allowed to look at your {}. The tiny arrow next to the eye changes that.", screens::call(&self.monitors, *first))); }
+        }
+        Ok(self.sight_of(&places, HWND::default()))
+    }
+
+    /// These monitors, and the window in front on the first one. `except` is never the one you mean.
+    fn sight_of(&self, places: &[usize], except: HWND) -> Sight {
         let (area, front) = eyes::target(self.talk.before);
-        let Some(m) = self.monitors.get(place) else { return Ok(Sight { area, window: self.talk.before, front }) };
-        if !self.settings.may_see(&m.id) { return Err(format!("I'm not allowed to look at your {}. The tiny arrow next to the eye changes that.", screens::call(&self.monitors, place))); }
-        if m.area == (area.left, area.top, area.right, area.bottom) { return Ok(Sight { area, window: self.talk.before, front }); }
-        let area = RECT { left: m.area.0, top: m.area.1, right: m.area.2, bottom: m.area.3 };
-        let window = win::top_window_on(area);
-        Ok(Sight { area, window, front: if window.0.is_null() { String::new() } else { eyes::title(window) } })
+        let rect = |a: (i32, i32, i32, i32)| RECT { left: a.0, top: a.1, right: a.2, bottom: a.3 };
+        let shots: Vec<(String, RECT)> = places.iter().filter_map(|i| Some((screens::call(&self.monitors, *i), rect(self.monitors.get(*i)?.area)))).collect();
+        let about = self.about(places);
+        let Some(first) = shots.first().map(|s| s.1) else { return Sight { area, window: self.talk.before, front, shots: vec![("screen".into(), area)], about } };
+        let using = places.contains(&self.here());
+        if using && (first == area || shots.len() > 1) && self.talk.before != except { return Sight { area: first, window: self.talk.before, front, shots, about }; }
+        let window = win::top_window_on(first, except);
+        Sight { area: first, window, front: if window.0.is_null() { String::new() } else { eyes::title(window) }, shots, about }
+    }
+
+    /// Which screens these are, and which others there are, so nobody claims to see something that isn't in the picture.
+    fn about(&self, places: &[usize]) -> String {
+        if self.monitors.len() < 2 { return String::new(); }
+        let names = |list: Vec<usize>| list.into_iter().map(|i| screens::call(&self.monitors, i)).collect::<Vec<_>>().join(" and the ");
+        let (open, shut): (Vec<usize>, Vec<usize>) = (0..self.monitors.len()).filter(|i| !places.contains(i)).partition(|i| self.settings.may_see(&self.monitors[*i].id));
+        let mut t = format!("You're looking at my {}.", names(places.to_vec()));
+        if !open.is_empty() { t += &format!(" You may also look at the {}, but I'd have to ask for that one, or for both screens.", names(open)); }
+        if !shut.is_empty() { t += &format!(" You may not look at the {}. The tiny arrow next to the eye button changes that.", names(shut)); }
+        t
     }
 
     fn show_views(&mut self, open: bool) {
@@ -342,18 +398,21 @@ impl App {
         if let Some(b) = &mut self.bar { b.show_views(views); }
     }
 
-    /// Puts a frame around the screen they'd look at, while the pointer is on the eye or on a screen in the list.
+    /// Puts a frame around each screen they'd look at, while the pointer is on the eye or on a screen in the list.
     fn peek_step(&mut self) {
         let Some(b) = &self.bar else { return };
-        let wanted = if b.waiting.is_some() || self.monitors.len() < 2 { None } else if b.on_eye() { self.place(&b.text()) } else { b.on_view() };
-        let Some(i) = wanted.filter(|i| *i < self.monitors.len()) else { self.talk.over = None; self.talk.peek = None; return };
-        if self.talk.over.map(|o| o.0) != Some(i) { self.talk.over = Some((i, self.now)); }
-        if self.talk.over.is_some_and(|o| self.now - o.1 < 0.12) { return; }       // only passing by
-        let open = self.settings.may_see(&self.monitors[i].id);
-        if self.talk.peek.as_ref().is_some_and(|p| p.0 == i && p.1 == open) { return; }
-        let text = if open { "They'd look at this screen" } else { "They can't look at this screen" };
-        let area = self.monitors[i].area;
-        self.talk.peek = Mark::new(self.ui, What::Screen { text: text.into(), open }, area, area.1).ok().map(|m| (i, open, m));
+        let mut wanted = if b.waiting.is_some() || self.monitors.len() < 2 { Vec::new() } else if b.on_eye() { self.places(who::which_screen(&b.text())) } else { b.on_view().into_iter().collect() };
+        wanted.retain(|i| *i < self.monitors.len());
+        if wanted.is_empty() { self.talk.over = None; self.talk.peek.clear(); return; }
+        if self.talk.over.as_ref().map(|o| &o.0) != Some(&wanted) { self.talk.over = Some((wanted.clone(), self.now)); }
+        if self.talk.over.as_ref().is_some_and(|o| self.now - o.1 < 0.12) { return; }       // only passing by
+        let now: Vec<(usize, bool)> = wanted.into_iter().map(|i| (i, self.settings.may_see(&self.monitors[i].id))).collect();
+        if self.talk.peek.iter().map(|p| (p.0, p.1)).eq(now.iter().copied()) { return; }
+        self.talk.peek = now.into_iter().filter_map(|(i, open)| {
+            let text = if open { "They'd look at this screen" } else { "They can't look at this screen" };
+            let area = self.monitors[i].area;
+            Mark::new(self.ui, What::Screen { text: text.into(), open }, area, area.1).ok().map(|m| (i, open, m))
+        }).collect();
         if let Some(b) = &self.bar { b.raise(); }
     }
 
@@ -370,7 +429,7 @@ impl App {
         let Some((goal, n)) = self.talk.walk.as_mut().map(|w| { w.again = None; (w.goal.clone(), w.said.iter().filter(|s| !s.starts_with('(')).count() + 1) }) else { return };
         if self.bar.as_ref().map_or(true, |b| b.waiting.is_some()) { return; }
         let asked = format!("Step {n}: {goal}");
-        match self.sight(&goal) {
+        match self.sight(who::which_screen(&goal), true) {
             Ok(s) => {
                 self.attend();
                 self.show_card(None);
@@ -410,6 +469,17 @@ impl App {
         let (screen, front) = (*screen, *front);
         let (area, window, typing, round) = match p {
             Point::Spot(n) => { let Some(s) = n.checked_sub(1).and_then(|n| spots.get(n)) else { return }; (s.area, s.window, s.is_box(), false) }
+            Point::Box { sides, pixels } => {
+                let (w, h) = (screen.right - screen.left, screen.bottom - screen.top);
+                let (pw, ph) = if pixels { eyes::fit(w, h) } else { (1, 1) };
+                let across = |v: f32| screen.left + (v / pw as f32 * w as f32).round() as i32;
+                let down = |v: f32| screen.top + (v / ph as f32 * h as f32).round() as i32;
+                // Never thinner than a line of small text, and all of it on the screen.
+                let part = |a: i32, b: i32, lo: i32, hi: i32| { let grow = ((14.0 * self.ui) as i32 - (b - a)).max(0) / 2; let a = (a - grow).clamp(lo, hi - 14); (a, (b + grow).clamp(a + 14, hi)) };
+                let ((l, r), (t, b)) = (part(across(sides[0]), across(sides[2]), screen.left, screen.right), part(down(sides[1]), down(sides[3]), screen.top, screen.bottom));
+                let window = win::window_at((l + r) / 2, (t + b) / 2);
+                ((l, t, r, b), if window != 0 && !win::is_ours(window) { window } else { front }, false, false)
+            }
             Point::At(x, y) => {
                 let r = (28.0 * self.ui) as i32;
                 let at = |lo: i32, hi: i32, t: f32| (lo + ((hi - lo) as f32 * t) as i32).clamp(lo + r, (hi - r).max(lo + r));
@@ -697,7 +767,7 @@ impl App {
                     if up { self.go_on(); }
                 }
                 ai::Event::Typed(code::Typed::Say { asked, text }) => self.typed_answer(asked, text),
-                ai::Event::Typed(code::Typed::Look { asked, back }) => self.glance(asked, back),
+                ai::Event::Typed(code::Typed::Look { asked, screen, show, back }) => self.glance(asked, &screen, show, back),
             }
         }
         if std::mem::take(&mut self.ai.code_joined) { self.greet_code(); }
@@ -762,11 +832,13 @@ impl App {
         if !self.settings.ai { return; }
         let Some((i, all)) = self.meant(&asked) else { return };
         let words = who::spoken_to(&asked, &self.labels()).map_or(asked.as_str(), |s| s.1).to_string();
-        let help = std::mem::take(&mut self.talk.help);
-        let r = ai::typed_reply(&words, &text, &help);
+        // Only what was just looked at can be pointed at.
+        let help = self.talk.help.take();
+        let mut r = ai::typed_reply(&words, &text, help.as_ref().unwrap_or(&Help::default()));
+        if help.is_none() { r.point = None; }
         let (id, coat) = (self.crew.brains[i].id, self.coat(i));
         if let Some(b) = self.bar.as_mut().filter(|b| b.waiting.is_none() && !asked.is_empty()) {
-            if self.talk.walk.is_none() { b.say(Some(Said { asked, lines: vec![Line { coat, text: r.text.clone(), trick: r.trick.map(|t| t.label()).unwrap_or_default(), failed: false }], ..Said::default() })); }
+            if self.talk.walk.is_none() { b.say(Some(Said { asked, looked: help.is_some(), lines: vec![Line { coat, text: r.text.clone(), trick: r.trick.map(|t| t.label()).unwrap_or_default(), failed: false }], ..Said::default() })); }
         }
         let _ = self.crew.brains[i].act("idle");
         self.crew.brains[i].answer(&r.text);
@@ -777,53 +849,51 @@ impl App {
         for id in who { self.do_trick(trick, id); }
     }
 
-    /// Claude Code wants to see your screen, because you asked it to in its own window. The same switches count.
-    fn glance(&mut self, asked: String, back: code::Back) {
+    /// Claude Code wants to see your screen, because you asked it to. The same switches count.
+    fn glance(&mut self, asked: String, screen: &str, show: bool, back: code::Back) {
         let no = |why: &str| code::show(back, Err(why));
         if !self.settings.ai || !self.wish().allows("screen", code::SOURCE) { return no("They haven't allowed this yet. Tell them to switch on \"May look at your screen\" in Studio, on the AI chat page."); }
         if self.talk.glance.is_some() || self.talk.shot.is_some() { return no("Another picture is being taken right now. Try again in a moment."); }
         self.note_front();
-        let mut about = String::new();
-        let mut sight = self.sight(&asked);
+        let show = show || who::wants_a_hand(&asked) != Hand::No;
+        let which = who::screen_called(screen).or_else(|| who::which_screen(&asked));
+        // Claude's own window is never the one you mean, even if it's in front because you type there.
+        let typing = if win::is_terminal(self.talk.before) { self.talk.before } else { HWND::default() };
+        let mut sight = self.sight(which, show).map(|s| if s.window == typing { let p = self.places(which); self.sight_of(&if show { p.into_iter().filter(|i| self.is_at(*i, s.area)).collect() } else { p }, typing) } else { s });
         // The window you type in may be on a screen they can't look at. If there's just one other, that's the one you mean.
-        if sight.is_err() && who::which_screen(&asked).is_none() {
+        if sight.is_err() && which.is_none() {
             let open: Vec<usize> = (0..self.monitors.len()).filter(|i| self.settings.may_see(&self.monitors[*i].id)).collect();
-            if let [only] = open[..] {
-                let a = self.monitors[only].area;
-                let area = RECT { left: a.0, top: a.1, right: a.2, bottom: a.3 };
-                let window = win::top_window_on(area);
-                about = format!(" It's their {}, the only one they let you look at.", screens::call(&self.monitors, only));
-                sight = Ok(Sight { area, window, front: if window.0.is_null() { String::new() } else { eyes::title(window) } });
-            }
+            if open.len() == 1 { sight = Ok(self.sight_of(&open, typing)); }
         }
         let sight = match sight { Ok(s) => s, Err(why) => return no(&format!("Not allowed. Tell them this: {why}")) };
         self.talk.aim = None;
         if let Some((i, _)) = self.meant(&asked) { let _ = self.crew.brains[i].act("think"); }
-        if let Some(b) = &self.bar { b.hide_from_pictures(true); }
-        // Buttons of the window you're typing in are never what you're looking for.
-        let search = (who::wants_a_hand(&asked) != Hand::No && sight.window != self.talk.before).then(|| spots::find(sight.window, sight.area, &asked));
-        let shot = Shot { text: asked, done: eyes::look(sight.area), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() };
-        self.talk.glance = Some((shot, back, about));
+        if let Some(b) = &mut self.bar { b.hide_from_pictures(true); b.looked(); }
+        let search = show.then(|| spots::find(sight.window, sight.area, &asked));
+        self.talk.glance = Some((Shot { text: asked, done: eyes::look(sight.shots.iter().map(|s| s.1).collect()), sight, jpeg: None, search, spots: Vec::new(), since: Instant::now() }, back));
     }
 
+    fn is_at(&self, i: usize, a: RECT) -> bool { self.monitors.get(i).is_some_and(|m| m.area == (a.left, a.top, a.right, a.bottom)) }
+
     fn glance_step(&mut self) {
-        let Some((s, _, _)) = &mut self.talk.glance else { return };
+        let Some((s, _)) = &mut self.talk.glance else { return };
         let had = s.jpeg.is_some();
         let Some(ok) = s.ready() else {
             if !had && s.jpeg.is_some() { if let Some(b) = &self.bar { b.hide_from_pictures(false); } }
             return;
         };
-        let Some((s, back, about)) = self.talk.glance.take() else { return };
+        let Some((mut s, back)) = self.talk.glance.take() else { return };
         if let Some(b) = &self.bar { b.hide_from_pictures(false); }
-        let Some(jpeg) = s.jpeg.filter(|_| ok) else { return code::show(back, Err("The picture didn't work. Tell them to try again.")) };
-        let help = Help { window: s.sight.front.clone(), spots: s.spots.iter().map(Spot::line).collect(), names: s.spots.iter().map(|x| x.name.clone()).collect(), walk: None };
-        let mut msg = format!("Their screen right now.{about}");
-        if who::wants_a_hand(&s.text) != Hand::No {
+        let Some(jpeg) = s.jpeg.take().filter(|_| ok) else { return code::show(back, Err("The picture didn't work. Tell them to try again.")) };
+        let pictures = s.sight.pictures(jpeg);
+        let mut msg = format!("Their screen right now. {}", s.sight.about.replace(" my ", " their ").replace("but I'd have to ask for that one, or for both screens", "with screen set to its name or to \"both\", if that's what they mean"));
+        if pictures.len() == 1 {
+            let help = Help { size: Some(s.sight.size()), window: s.sight.front.clone(), spots: s.spots.iter().map(Spot::line).collect(), names: s.spots.iter().map(|x| x.name.clone()).collect(), walk: None };
             msg += &help.note();
             self.talk.seen = Some((s.spots, s.sight.area, s.sight.window.0 as isize));
-            self.talk.help = help;
-        }
-        code::show(back, Ok((&msg, &jpeg)));
+            self.talk.help = Some(help);
+        } else { msg += " To highlight something, look again at just that screen first."; }
+        code::show(back, Ok((&msg, &pictures)));
     }
 
     /// Asks the question once the picture is there, and the list of buttons if it needs one.
@@ -840,12 +910,15 @@ impl App {
             return;
         };
         let asked_where = who::wants_a_hand(&s.text) != Hand::No || self.talk.walk.is_some();
+        let exact = self.wish().online();
         let help = asked_where.then(|| Help {
+            size: exact.then(|| s.sight.size()),
             window: s.sight.front.clone(), spots: s.spots.iter().map(Spot::line).collect(), names: s.spots.iter().map(|x| x.name.clone()).collect(),
             walk: self.talk.walk.as_ref().map(|w| Steps { goal: w.goal.clone(), said: w.said.clone() }),
         });
         self.talk.seen = help.is_some().then_some((s.spots, s.sight.area, s.sight.window.0 as isize));
-        self.question(s.text, Some(Picture { jpeg: Arc::new(jpeg), front: s.sight.front }), help);
+        let shots = s.sight.pictures(jpeg);
+        self.question(s.text, Some(Picture { shots, front: s.sight.front, about: s.sight.about }), help);
     }
 
     /// Handles what was clicked and typed. False means the bar was closed.

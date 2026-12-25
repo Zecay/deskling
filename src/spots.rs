@@ -43,6 +43,10 @@ pub fn find(window: HWND, inside: RECT, about: &str) -> Receiver<Vec<Spot>> {
         for (w, most) in win::menus_of(window).into_iter().chain([window]).map(|w| (w, 600)).chain(win::taskbar_on(inside).map(|w| (w, MOST_IN_TASKBAR))) {
             if w != 0 { spots.extend(collect(w, screen).unwrap_or_default().into_iter().take(most)); }
         }
+        // What's behind another window can't be clicked. Asking about thousands of them would take too long.
+        if spots.len() <= 800 {
+            spots.retain(|s| !win::covered((s.area.0 + s.area.2) / 2, (s.area.1 + s.area.3) / 2, s.window));
+        }
         let _ = tell.send(best(spots, &about));
         if com { CoUninitialize(); }
     });

@@ -95,6 +95,7 @@ pub fn find(list: &[Monitor], which: Which, now: usize) -> Option<usize> {
     let n = list.len();
     match which {
         _ if n == 0 => None,
+        Which::All => Some(now),
         Which::Left => Some(0),
         Which::Right => Some(n - 1),
         Which::Middle => (n > 2).then_some(n / 2),

@@ -56,6 +56,8 @@ pub fn busy_fullscreen(own: &[isize]) -> bool {
         if hwnd.0.is_null() || own.contains(&(hwnd.0 as isize)) || IsZoomed(hwnd).as_bool() { return false; }
         let class = class_name(hwnd);
         if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return false; }
+        // Alt+Tab and Task View fill the screen too, but only while you pick a window.
+        if owner(hwnd) != 0 && owner(hwnd) == owner(GetShellWindow()) { return false; }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() { return false; }
         let mut rc = RECT::default();
@@ -72,6 +74,26 @@ pub fn window_at(x: i32, y: i32) -> isize {
         let root = GetAncestor(hwnd, GA_ROOT);
         (if root.0.is_null() { hwnd } else { root }).0 as isize
     }
+}
+
+/// The program a window belongs to.
+fn owner(hwnd: HWND) -> u32 {
+    let mut p = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut p)); }
+    p
+}
+
+/// One of our own windows.
+pub fn is_ours(window: isize) -> bool { owner(HWND(window as *mut c_void)) == std::process::id() }
+
+/// A window you type commands in, like the one Claude Code runs in.
+pub fn is_terminal(hwnd: HWND) -> bool { matches!(class_name(hwnd).as_str(), "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass" | "mintty" | "org.wezfurlong.wezterm") }
+
+/// Another app's window lies over this spot, so you can't see what's there. Our own windows don't count, because they move aside.
+pub fn covered(x: i32, y: i32, window: isize) -> bool {
+    let top = window_at(x, y);
+    let who = owner(HWND(top as *mut c_void));
+    top != 0 && top != window && who != std::process::id() && who != owner(HWND(window as *mut c_void))
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -211,15 +233,14 @@ fn front_to_back(mut f: impl FnMut(HWND, &RECT) -> bool) {
 }
 
 /// The app window in front on this monitor.
-pub fn top_window_on(area: RECT) -> HWND {
+pub fn top_window_on(area: RECT, except: HWND) -> HWND {
     let mut found = HWND::default();
-    front_to_back(|w, r| { if is_app_window(w) && center_in(r, &area) { found = w; } found.0.is_null() });
+    front_to_back(|w, r| { if w != except && is_app_window(w) && center_in(r, &area) { found = w; } found.0.is_null() });
     found
 }
 
 /// Menus and other small windows this app has open on top of its window.
 pub fn menus_of(window: isize) -> Vec<isize> {
-    let owner = |w: HWND| { let mut p = 0; unsafe { GetWindowThreadProcessId(w, Some(&mut p)); } p };
     let (mine, mut found) = (owner(HWND(window as *mut c_void)), Vec::new());
     if mine == 0 { return found; }
     front_to_back(|w, r| {

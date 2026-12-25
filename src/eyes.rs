@@ -34,20 +34,21 @@ pub fn title(window: HWND) -> String {
     String::from_utf16_lossy(&title[..n]).chars().filter(|c| !c.is_control() && *c != '"').take(120).collect()
 }
 
-/// Takes the picture on another thread. The short wait lets Windows leave our own bar out of it.
-pub fn look(area: RECT) -> Receiver<Option<Vec<u8>>> {
+/// Takes the pictures on another thread, one for each screen. The short wait lets Windows leave our own bar out of them.
+pub fn look(areas: Vec<RECT>) -> Receiver<Option<Vec<Vec<u8>>>> {
     let (tell, done) = channel();
     std::thread::spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         std::thread::sleep(Duration::from_millis(60));
         let _ = DwmFlush();
-        let _ = tell.send(capture(area).ok().filter(|j| !j.is_empty()));
+        let _ = tell.send(areas.into_iter().map(|a| capture(a).ok().filter(|j| !j.is_empty())).collect());
         if com { CoUninitialize(); }
     });
     done
 }
 
-fn fit(w: i32, h: i32) -> (i32, i32) {
+/// How large the picture of something this size is.
+pub fn fit(w: i32, h: i32) -> (i32, i32) {
     let k = (LONGEST as f32 / w.max(h).max(1) as f32).min(1.0);
     (((w as f32 * k).round() as i32).max(1), ((h as f32 * k).round() as i32).max(1))
 }
