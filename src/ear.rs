@@ -17,6 +17,7 @@ const BUFFERS: usize = 6;
 const BEFORE: usize = 14 * FRAME;      // kept from just before you start, so the first sound isn't cut off
 const PAUSE: usize = 30;               // this many quiet frames in a row end a phrase
 const SHORTEST: usize = 7;             // loud frames in a phrase. Clicks and coughs have fewer
+const VOICED: usize = 4;               // of those, frames that sound like a voice. Typing, taps and rustling have none
 const LONGEST: usize = 900;            // frames: models listen to about 30 s at once
 
 /// Finds the parts with speech in them. It learns how loud the room is, so a fan doesn't count.
@@ -25,6 +26,25 @@ pub struct Detector { floor: f32, before: VecDeque<i16>, phrase: Vec<i16>, recen
 fn loudness(frame: &[i16]) -> f32 {
     let mean = frame.iter().map(|s| *s as f32).sum::<f32>() / frame.len().max(1) as f32;
     (frame.iter().map(|s| (*s as f32 - mean).powi(2)).sum::<f32>() / frame.len().max(1) as f32).sqrt() / 32768.0
+}
+
+/// How much this sounds like a voice: 1 repeats perfectly at the pitch of one, near 0 is only noise.
+fn pitch(frame: &[i16]) -> f32 {
+    let (mut last, mut out) = (0.0, 0.0);
+    // Half the samples are plenty. Rumble below any voice is taken out, because it would look like a very steady one.
+    let x: Vec<f32> = frame.chunks_exact(2).map(|p| {
+        let v = (p[0] as f32 + p[1] as f32) / 2.0;
+        out = v - last + 0.92 * out;
+        last = v;
+        out
+    }).collect();
+    let rate = RATE as usize / 2;
+    (rate / 400..=rate / 75).filter(|lag| lag * 2 < x.len()).map(|lag| {
+        let (a, b) = (&x[..x.len() - lag], &x[lag..]);
+        let (mut ab, mut aa, mut bb) = (0.0, 1.0, 1.0);
+        for (p, q) in a.iter().zip(b) { ab += p * q; aa += p * p; bb += q * q; }
+        ab / f32::sqrt(aa * bb)
+    }).fold(0.0, f32::max)
 }
 
 impl Detector {
@@ -49,7 +69,10 @@ impl Detector {
         }
         self.phrase.extend_from_slice(frame);
         if loud { self.loud += 1; self.quiet = 0; } else { self.quiet += 1; }
-        if self.quiet >= PAUSE || self.phrase.len() >= LONGEST * FRAME { return self.finish(); }
+        if self.quiet >= PAUSE || self.phrase.len() >= LONGEST * FRAME {
+            let over = self.floor * 2.0 + 0.0025;
+            return self.finish().filter(|p| p.chunks_exact(FRAME).filter(|f| loudness(f) > over && pitch(f) > 0.55).nth(VOICED - 1).is_some());
+        }
         None
     }
 
@@ -212,6 +235,20 @@ mod tests {
         assert!(phrases(&mut d, &[sound(12.0, 0.0, 0.02)]).len() <= 1, "a fan may fool it once, until it knows the room");
         assert!(phrases(&mut d, &[sound(12.0, 0.0, 0.02)]).is_empty());
         assert_eq!(phrases(&mut d, &[sound(1.0, 0.3, 0.02), sound(2.0, 0.0, 0.02)]).len(), 1, "and it still hears you over it");
+    }
+
+    #[test]
+    fn typing_and_rustling_are_not_a_voice() {
+        // Long enough and loud enough, but only noise.
+        let rustle = || sound(0.9, 0.0, 0.2);
+        let mut d = Detector::new();
+        assert!(phrases(&mut d, &[sound(1.0, 0.0, 0.002), rustle(), sound(1.5, 0.0, 0.002)]).is_empty());
+        let keys: Vec<Vec<i16>> = (0..12).flat_map(|_| [sound(0.09, 0.0, 0.25), sound(0.12, 0.0, 0.002)]).collect();
+        assert!(phrases(&mut d, &[keys, vec![sound(1.5, 0.0, 0.002)]].concat()).is_empty());
+        // A voice over the same noise still counts, and so does anything you hand over yourself with the button.
+        assert_eq!(phrases(&mut d, &[sound(0.9, 0.3, 0.1), sound(1.5, 0.0, 0.002)]).len(), 1);
+        phrases(&mut d, &[rustle()]);
+        assert!(d.finish().is_some());
     }
 
     #[test]

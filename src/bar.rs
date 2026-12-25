@@ -1,5 +1,5 @@
 //! The talk bar: a floating pill for typing or speaking to one buddy or all of them, with the answers right inside it.
-//! Drag it and it snaps to the nearest corner or edge.
+//! Drag it anywhere: by any part of it that isn't text you typed. It stays where you let go.
 //!
 //! It's three windows that move as one. The glow is see-through to the mouse, the plate is everything you can click,
 //! and on top sits a real Windows text box, so pasting, selecting and other keyboards all work.
@@ -23,18 +23,18 @@ use crate::gpu::Color;
 use crate::paint::*;
 
 pub const MAX_MESSAGE: usize = 2000;
-pub const SPOTS: usize = 6;
-pub const DEFAULT_SPOT: u8 = 1;       // top centre
 /// Things to try, shown until you've said something.
 pub const IDEAS: [&str; 4] = ["Do a backflip", "Draw a heart", "Come here", "Tell me a joke"];
 const MAX_ROWS: i32 = 5;
-const GLIDE: f32 = 0.2;               // s to a new spot
+const GLIDE: f32 = 0.16;              // s to line up after you let go
 const APPEAR: f32 = 0.18;
 const FRAME: Duration = Duration::from_millis(30);
 
 // Sizes before display scaling.
 const WIDTH: f64 = 600.0;
 const MARGIN: f64 = 14.0;             // to the edge of the screen
+const SNAP: f64 = 26.0;               // this close to an edge or the middle, it lines up with it
+const NUDGE: f64 = 5.0;               // moving less than this is still a click
 const ROW: f64 = 56.0;
 const CORNER: f32 = 26.0;
 const TEXT_X: f64 = 66.0;
@@ -56,7 +56,7 @@ const EN_CHANGE: usize = 0x300;
 const WM_MOUSELEAVE: u32 = 0x2A3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Input { Send, Escape, Mic, Eye, Close, Press, Release, Focus(bool), Changed, Idea(usize), Who, Person(usize), Button(usize) }
+pub enum Input { Send, Escape, Mic, Eye, Close, Release, Focus(bool), Changed, Idea(usize), Who, Person(usize), Button(usize) }
 
 /// What the microphone is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -81,13 +81,15 @@ pub struct Line { pub coat: Color, pub text: String, pub trick: String, pub fail
 pub struct Card { pub text: String, pub buttons: Vec<String>, pub progress: Option<f32> }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Who, Chip(usize) }
+enum Zone { #[default] Nothing, Mic, Send, Close, Eye, Who, Chip(usize), Grip }
 
 /// How many people fit in the list. The rest are still there under Everyone.
 pub const MOST_PEOPLE: usize = 15;
-const LIT: usize = 5 + MOST_PEOPLE + 1;
+const LIT: usize = GRIP + 1;
+const GRIP: usize = 5 + MOST_PEOPLE + 1;
 
-enum Raw { Key(Input), Down(i32, i32), Up }
+/// Mouse positions are on the desktop, because the bar moves along with them.
+enum Raw { Key(Input), Down((i32, i32)), Up((i32, i32)) }
 
 #[derive(Clone, Copy, Default)]
 struct Tools { ui: f64, body: HFONT, back: HBRUSH }
@@ -98,9 +100,20 @@ thread_local! {
     static TOOLS: Cell<Tools> = Cell::new(Tools::default());
     static MOUSE: Cell<(i32, i32)> = const { Cell::new((-1, -1)) };
     static BOX_PROC: Cell<isize> = const { Cell::new(0) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };      // show the "move" pointer
 }
 
 fn push(i: Input) { RAW.with(|q| q.borrow_mut().push(Raw::Key(i))); }
+
+/// A mouse button went down or up on one of our windows. Until it's up again, that window gets all mouse movement.
+unsafe fn click(hwnd: HWND, down: bool, at: (i32, i32)) {
+    let mut p = POINT { x: at.0, y: at.1 };
+    let _ = ClientToScreen(hwnd, &mut p);
+    if down { SetCapture(hwnd); } else { let _ = ReleaseCapture(); }
+    RAW.with(|q| q.borrow_mut().push(if down { Raw::Down((p.x, p.y)) } else { Raw::Up((p.x, p.y)) }));
+}
+
+fn point(lp: LPARAM) -> (i32, i32) { ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32) }
 
 fn bgr(c: u32) -> COLORREF { COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | (c >> 16)) }
 
@@ -108,14 +121,13 @@ fn px(v: f64) -> i32 { (v * TOOLS.with(Cell::get).ui).round() as i32 }
 
 /// Everything apart from the text box: buttons, and dragging.
 extern "system" fn plate_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let at = ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),      // the text box keeps the keyboard
-            WM_LBUTTONDOWN => { SetCapture(hwnd); RAW.with(|q| q.borrow_mut().push(Raw::Down(at.0, at.1))); LRESULT(0) }
-            WM_LBUTTONUP => { let _ = ReleaseCapture(); RAW.with(|q| q.borrow_mut().push(Raw::Up)); LRESULT(0) }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => { click(hwnd, msg == WM_LBUTTONDOWN, point(lp)); LRESULT(0) }
+            WM_SETCURSOR if MOVING.with(Cell::get) => { SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()); LRESULT(1) }
             WM_MOUSEMOVE => {
-                MOUSE.with(|m| m.set(at));
+                MOUSE.with(|m| m.set(point(lp)));
                 let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut track);
                 LRESULT(0)
@@ -164,6 +176,9 @@ extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 normal(EM_SETSEL, WPARAM(word_start(&text[..end as usize])), LPARAM(end as isize));
                 normal(WM_CLEAR, WPARAM(0), LPARAM(0))
             }
+            // Nothing typed means nothing to select, so the empty box is one more place to drag the bar by.
+            (WM_LBUTTONDOWN, _) if GetWindowTextLengthW(hwnd) == 0 => { let _ = SetFocus(hwnd); click(hwnd, true, point(lp)); LRESULT(0) }
+            (WM_LBUTTONUP, _) if GetCapture() == hwnd && GetWindowTextLengthW(hwnd) == 0 => { click(hwnd, false, point(lp)); LRESULT(0) }
             (WM_PAINT, _) => {
                 let r = normal(msg, wp, lp);
                 if GetWindowTextLengthW(hwnd) == 0 {
@@ -195,23 +210,45 @@ fn word_start(text: &[u16]) -> usize {
     text[..end].iter().rposition(|c| blank(*c)).map_or(0, |i| i + 1)
 }
 
+/// Whether the pointer moved too much for a click.
+fn far(a: (i32, i32), b: (i32, i32)) -> bool { (a.0 - b.0).abs().max((a.1 - b.1).abs()) > px(NUDGE) }
+
 // ---- where it sits ------------------------------------------------------------------------
 
 type Area = (i32, i32, i32, i32);
 
-/// The top-left corner for a spot: top left, top centre, top right, then the same along the bottom.
-pub fn anchor(spot: u8, a: Area, size: (i32, i32), margin: i32) -> (i32, i32) {
-    let x = match spot % 3 { 0 => a.0 + margin, 1 => (a.0 + a.2 - size.0) / 2, _ => a.2 - margin - size.0 };
-    (x, if spot < 3 { a.1 + margin } else { a.3 - margin - size.1 })
-}
+/// Where the bar sits, as parts of the room there is: 0 is the left or top edge, 1 the right or bottom one.
+/// That way it's in the same place on a monitor of any size. `y` is about the line you type on, which never jumps around.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place { pub x: f32, pub y: f32 }
 
-/// The spot closest to where it was dropped.
-pub fn nearest(at: (i32, i32), a: Area, size: (i32, i32), margin: i32) -> u8 {
-    (0..SPOTS as u8).min_by_key(|s| {
-        let p = anchor(*s, a, size, margin);
-        let (dx, dy) = ((p.0 - at.0) as i64, (p.1 - at.1) as i64);
-        dx * dx + dy * dy
-    }).unwrap_or(DEFAULT_SPOT)
+impl Default for Place { fn default() -> Self { Place { x: 0.5, y: 0.0 } } }     // top centre
+
+impl Place {
+    /// In the lower half the answers go above the text, so there's always room for them.
+    fn upward(self) -> bool { self.y > 0.5 }
+
+    /// The first and last position a piece this long can have.
+    fn range(from: i32, to: i32, length: i32, margin: i32) -> (i32, i32) { (from + margin, (to - margin - length).max(from + margin)) }
+
+    /// The bar's top-left corner. `row` is the height of one line of text.
+    fn corner(self, a: Area, size: (i32, i32), row: i32, margin: i32) -> (i32, i32) {
+        let along = |(lo, hi): (i32, i32), t: f32| lo + ((hi - lo) as f32 * t.clamp(0.0, 1.0)).round() as i32;
+        let y = along(Self::range(a.1, a.3, row, margin), self.y);
+        let y = if self.upward() { y + row - size.1 } else { y };
+        (along(Self::range(a.0, a.2, size.0, margin), self.x), y.min(a.3 - margin - size.1).max(a.1 + margin))
+    }
+
+    /// The place for a bar whose text line was let go here. Close to an edge or the middle, it lines up.
+    fn at(line: (i32, i32), a: Area, width: i32, row: i32, margin: i32, snap: i32) -> Place {
+        let part = |v: i32, (lo, hi): (i32, i32), middle: bool| {
+            if v - lo <= snap || hi <= lo { return 0.0; }
+            if hi - v <= snap { return 1.0; }
+            if middle && (v - (lo + hi) / 2).abs() <= snap { return 0.5; }
+            (v - lo) as f32 / (hi - lo) as f32
+        };
+        Place { x: part(line.0, Self::range(a.0, a.2, width, margin), true), y: part(line.1, Self::range(a.1, a.3, row, margin), false) }
+    }
 }
 
 // ---- drawing ------------------------------------------------------------------------------
@@ -304,12 +341,13 @@ pub struct Bar {
     card: Option<Card>,
     look: Look,
     mic_since: Instant,
-    spot: u8,
+    spot: Place,
     area: Area,
     rows: i32,
     line: i32,
     at: (i32, i32),
-    drag: Option<(i32, i32)>,
+    press: Option<(Zone, (i32, i32))>,     // the mouse button went down here: a click, unless it starts moving
+    drag: Option<(i32, i32)>,    // from the text line's corner to the pointer
     glide: Option<((i32, i32), Instant)>,
     born: Instant,
     drawn: Instant,
@@ -324,7 +362,7 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(ui: f64, buddy: u32, spot: u8, area: Area, draft: &str) -> Result<Self> {
+    pub fn new(ui: f64, buddy: u32, spot: Place, area: Area, draft: &str) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(None)?;
             let class = |name: PCWSTR, proc: WNDPROC| -> Result<()> {
@@ -349,7 +387,7 @@ impl Bar {
             // From here on, dropping the bar cleans everything up.
             let now = Instant::now();
             let mut bar = Bar { glow, plate, hwnd, edit: HWND::default(), tools, fonts, buddy, waiting: None, all: false, focused: false, said: None, people: Vec::new(), others: 0, card: None, look: Look::default(), mic_since: now, spot, area,
-                                rows: 1, line: 20, at: (0, 0), drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: [0.0; LIT],
+                                rows: 1, line: 20, at: (0, 0), press: None, drag: None, glide: None, born: now, drawn: now, dirty: true, empty: true, room: 0.0, heat: 0.0, lit: [0.0; LIT],
                                 levels: VecDeque::new(), chips: Vec::new(), laid: None };
             bar.lay();
             bar.room = bar.wanted();
@@ -366,7 +404,7 @@ impl Bar {
             if GetTextMetricsW(dc, &mut m).as_bool() { bar.line = m.tmHeight; }
             SelectObject(dc, was);
             ReleaseDC(bar.edit, dc);
-            bar.at = anchor(spot, area, bar.size(), px(MARGIN));
+            bar.at = bar.home();
             bar.place(bar.at);
             bar.set_text(draft);
             for h in [bar.glow.hwnd, bar.plate.hwnd, hwnd] { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); }
@@ -426,8 +464,8 @@ impl Bar {
     }
 
     fn row(&self) -> i32 { px(ROW) + (self.rows - 1) * self.line }
-    /// At the bottom of the screen the answer goes above the text, so the text stays where it is.
-    fn upward(&self) -> bool { self.spot >= 3 }
+    fn upward(&self) -> bool { self.spot.upward() }
+    fn home(&self) -> (i32, i32) { self.spot.corner(self.area, self.size(), px(ROW), px(MARGIN)) }
     fn row_top(&self) -> i32 { if self.upward() { self.room.round() as i32 } else { 0 } }
     fn size(&self) -> (i32, i32) { (px(WIDTH), self.row() + self.room.round() as i32) }
 
@@ -526,9 +564,9 @@ impl Bar {
         }
     }
 
-    /// Stays put in its corner when its size changes.
+    /// Stays put when its size changes.
     fn settle(&mut self) {
-        if self.drag.is_none() && self.glide.is_none() { self.at = anchor(self.spot, self.area, self.size(), px(MARGIN)); }
+        if self.drag.is_none() && self.glide.is_none() { self.at = self.home(); }
     }
 
     /// Which button is at this point of the plate.
@@ -541,6 +579,7 @@ impl Bar {
             if (x - cx * k).abs() <= r * k && (y - top - 28.0 * k).abs() <= r * k { return zone; }
         }
         if x >= 6.0 * k && x <= 63.0 * k && (y - top - 28.0 * k).abs() <= 22.0 * k { return Zone::Who; }
+        if y <= 13.0 * k && (x - WIDTH as f32 / 2.0 * k).abs() <= 44.0 * k { return Zone::Grip; }
         let y = y - self.shelf_top() as f32;
         if self.laid == Some(self.below()) {
             if let Some(i) = self.chips.iter().position(|c| x >= c.0 && x <= c.0 + c.2 && y >= c.1 - 3.0 * k && y <= c.1 + c.3 + 3.0 * k) { return Zone::Chip(i); }
@@ -556,15 +595,11 @@ impl Bar {
         for r in raw {
             let i = match r {
                 Raw::Key(i) => i,
-                Raw::Up => Input::Release,
-                Raw::Down(x, y) => match self.zone((x, y)) {
-                    Zone::Mic => Input::Mic,
-                    Zone::Send => if self.waiting.is_some() { Input::Escape } else { Input::Send },
-                    Zone::Close => Input::Close,
-                    Zone::Eye => Input::Eye,
-                    Zone::Who => Input::Who,
-                    Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), _ => Input::Idea(i) },
-                    Zone::Nothing => Input::Press,
+                Raw::Down(p) => { self.press = Some((self.zone((p.0 - self.at.0, p.1 - self.at.1)), p)); continue }
+                Raw::Up(_) if self.drag.is_some() => Input::Release,
+                Raw::Up(p) => match self.press.take() {
+                    Some((zone, from)) if !far(from, p) => match self.button(zone) { Some(i) => i, None => continue },
+                    _ => continue,
                 },
             };
             match i {
@@ -577,6 +612,19 @@ impl Bar {
         list
     }
 
+    /// What clicking there does.
+    fn button(&self, zone: Zone) -> Option<Input> {
+        Some(match zone {
+            Zone::Mic => Input::Mic,
+            Zone::Send => if self.waiting.is_some() { Input::Escape } else { Input::Send },
+            Zone::Close => Input::Close,
+            Zone::Eye => Input::Eye,
+            Zone::Who => Input::Who,
+            Zone::Chip(i) => match self.below() { Below::Who => Input::Person(i), Below::Card => Input::Button(i), _ => Input::Idea(i) },
+            Zone::Grip | Zone::Nothing => return None,
+        })
+    }
+
     /// Leaves the bar out of pictures of the screen for a moment, so it doesn't cover what you're asking about.
     pub fn hide_from_pictures(&self, hide: bool) {
         for h in [self.glow.hwnd, self.plate.hwnd, self.hwnd] { unsafe { let _ = SetWindowDisplayAffinity(h, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }); } }
@@ -584,23 +632,29 @@ impl Bar {
 
     pub fn moved_monitor(&mut self, area: Area) {
         self.area = area;
+        self.press = None;
         self.drag = None;
         self.glide = None;
         self.settle();
         self.dirty = true;
     }
 
-    pub fn pick_up(&mut self, cursor: (i32, i32)) {
+    /// It now follows the pointer, which went down at this point.
+    fn pick_up(&mut self, from: (i32, i32)) {
+        self.press = None;
         self.glide = None;
-        self.drag = Some((cursor.0 - self.at.0, cursor.1 - self.at.1));
+        self.drag = Some((from.0 - self.at.0, from.1 - self.at.1 - self.row_top()));
+        MOVING.with(|m| m.set(true));
+        unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()); }
     }
 
-    /// Let go: it glides to the nearest spot on the monitor it's over. Returns that spot.
-    pub fn drop_it(&mut self, area_at: impl Fn(i32, i32) -> Area) -> Option<u8> {
+    /// Let go: it stays there, or lines up if that's close to an edge or the middle. Returns its new place.
+    pub fn drop_it(&mut self, area_at: impl Fn(i32, i32) -> Area) -> Option<Place> {
         self.drag.take()?;
-        let (w, h) = self.size();
-        self.area = area_at(self.at.0 + w / 2, self.at.1 + h / 2);
-        self.spot = nearest(self.at, self.area, (w, h), px(MARGIN));
+        let line = (self.at.0, self.at.1 + self.row_top());
+        self.area = area_at(line.0 + px(WIDTH) / 2, line.1 + px(ROW) / 2);
+        self.spot = Place::at(line, self.area, px(WIDTH), px(ROW), px(MARGIN), px(SNAP));
+        self.at.1 = line.1 - self.row_top();        // the answer may have changed sides
         self.glide = Some((self.at, Instant::now()));
         self.dirty = true;
         Some(self.spot)
@@ -625,7 +679,7 @@ impl Bar {
         let since = self.drawn.elapsed();
         let hot = self.zone(MOUSE.with(Cell::get));
         let goals: [f32; LIT] = std::array::from_fn(|i| {
-            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, 3 => hot == Zone::Eye, 4 => hot == Zone::Who, i => hot == Zone::Chip(i - 5) };
+            let mine = match i { 0 => hot == Zone::Mic, 1 => hot == Zone::Send, 2 => hot == Zone::Close, 3 => hot == Zone::Eye, 4 => hot == Zone::Who, GRIP => hot == Zone::Grip || self.drag.is_some(), i => hot == Zone::Chip(i - 5) };
             f32::from(u8::from(mine))
         });
         let heat = if listening || thinking { 1.0 } else { 0.0 };
@@ -635,11 +689,13 @@ impl Bar {
         let busy = (listening || thinking) && since >= FRAME;
         // A move only shifts the windows. Everything else needs a new picture.
         let from = self.at;
+        if let Some((_, start)) = self.press.filter(|p| far(p.1, cursor)) { self.pick_up(start); }
+        MOVING.with(|m| m.set(hot == Zone::Grip || self.drag.is_some()));
         if let Some((dx, dy)) = self.drag {
-            self.at = (cursor.0 - dx, cursor.1 - dy);
+            self.at = (cursor.0 - dx, cursor.1 - dy - self.row_top());
         } else if let Some((start, began)) = self.glide {
             let t = (began.elapsed().as_secs_f32() / GLIDE).min(1.0);
-            let end = anchor(self.spot, self.area, self.size(), px(MARGIN));
+            let end = self.home();
             let e = 1.0 - (1.0 - t).powi(3);
             self.at = (start.0 + ((end.0 - start.0) as f32 * e).round() as i32, start.1 + ((end.1 - start.1) as f32 * e).round() as i32);
             if t >= 1.0 { self.glide = None; }
@@ -714,6 +770,9 @@ impl Bar {
         self.plate.draw(size, &self.fonts, k, |p| {
             p.fill(0.0, 0.0, w, h, CORNER * k, rgb(BACK));
             self.paint_row(p, t);
+            let grab = self.lit[GRIP];
+            let wide = (34.0 + 8.0 * grab) * k;
+            p.fill((w - wide) / 2.0, 5.0 * k, wide, 3.6 * k, 1.8 * k, [1.0, 1.0, 1.0, 0.17 + 0.4 * grab]);
             let shelf = self.shelf_top() as f32;
             if self.room > 1.0 {
                 let line = if self.upward() { self.room - k } else { shelf };
@@ -916,24 +975,42 @@ mod tests {
     use super::*;
 
     const A: Area = (0, 0, 1920, 1040);
-    const S: (i32, i32) = (450, 60);
+    const S: (i32, i32) = (450, 160);
+    const ROW: i32 = 60;
+
+    fn drop(line: (i32, i32), a: Area) -> Place { Place::at(line, a, S.0, ROW, 12, 26) }
+    fn corner(p: Place, a: Area) -> (i32, i32) { p.corner(a, S, ROW, 12) }
 
     #[test]
-    fn it_opens_at_the_top_and_reaches_every_corner() {
-        assert_eq!(anchor(DEFAULT_SPOT, A, S, 12), (735, 12));
-        assert_eq!([0, 2, 3, 4, 5].map(|s| anchor(s, A, S, 12)), [(12, 12), (1458, 12), (12, 968), (735, 968), (1458, 968)]);
-        assert_eq!(anchor(2, (1920, -200, 3840, 880), S, 12), (3378, -188), "also on a second monitor");
+    fn it_opens_at_the_top_in_the_middle_of_any_monitor() {
+        assert_eq!(corner(Place::default(), A), (735, 12));
+        assert_eq!(corner(Place::default(), (1920, -200, 3840, 880)), (2655, -188));
     }
 
     #[test]
-    fn dropping_it_snaps_to_the_closest_spot() {
-        for s in 0..SPOTS as u8 {
-            let p = anchor(s, A, S, 12);
-            assert_eq!(nearest(p, A, S, 12), s);
-            assert_eq!(nearest((p.0 + 90, p.1 - 60), A, S, 12), s);
+    fn it_stays_where_you_let_go() {
+        for line in [(300, 200), (1000, 333), (61, 480)] { assert_eq!(corner(drop(line, A), A), line); }
+        // Low on the screen the answer goes above the text, and the line you type on is still right there.
+        let (x, y) = corner(drop((300, 700), A), A);
+        assert_eq!((x, y + S.1 - ROW), (300, 700));
+    }
+
+    #[test]
+    fn near_an_edge_or_the_middle_it_lines_up() {
+        assert_eq!(corner(drop((30, 25), A), A), (12, 12));
+        assert_eq!(corner(drop((1440, 950), A), A), (1458, 868));
+        assert_eq!(corner(drop((715, 300), A), A), (735, 300));
+    }
+
+    #[test]
+    fn it_cant_get_lost_outside_the_screen() {
+        for line in [(-4000, -4000), (9000, 9000), (-50, 500), (1800, 1030)] {
+            let (x, y) = corner(drop(line, A), A);
+            assert!(x >= 12 && y >= 12 && x + S.0 <= 1908 && y + S.1 <= 1028, "{line:?} ended up at {x}, {y}");
         }
-        assert_eq!(nearest((-4000, 9000), A, S, 12), 3);
-        assert_eq!(nearest((1200, 100), A, S, 12), 2);
+        // Too tall for what's left below it, it moves up a bit. On a tiny screen it starts at the corner.
+        assert_eq!(Place { x: 0.5, y: 0.5 }.corner(A, (450, 700), ROW, 12).1, 328);
+        assert_eq!(corner(drop((50, 50), (0, 0, 300, 40)), (0, 0, 300, 40)), (12, 12));
     }
 
     #[test]

@@ -5,25 +5,27 @@ pub const CELL: i32 = 128;
 pub const MAX_TILES: usize = 8;
 
 const FRAME_STEP: i32 = 256;       // the buffer's edges snap to this, so it resizes rarely
+const AHEAD: i32 = 112;             // it already moves when the content gets this close to an edge, since moving takes a few frames
+const SPARE: i32 = 208;             // and then there's at least this much room on every side
 const SHRINK_AFTER: u32 = 180;     // frames of mostly wasted space before it shrinks
 
 pub type Tile = (i32, i32, i32, i32);
 
 /// Picks the part of the desktop the drawing buffer covers. A small buffer is what saves the GPU,
-/// and reallocating one is slow, so it only changes when the content leaves it or it's far too big.
+/// and reallocating one is slow, so it only changes when the content is about to leave it or it's far too big.
 #[derive(Clone, Debug, Default)]
 pub struct Fit { frame: Option<Tile>, roomy: u32 }
 
 impl Fit {
     pub fn next(&mut self, mask: &Mask) -> Option<Tile> {
         let need = mask.bounds()?;
-        let snug = (snap_down(need.0 - FRAME_STEP / 2), snap_down(need.1 - FRAME_STEP / 2),
-                    (snap_up(need.2 + FRAME_STEP / 2)).min(mask.w), (snap_up(need.3 + FRAME_STEP / 2)).min(mask.h));
+        let snug = (snap_down(need.0 - SPARE), snap_down(need.1 - SPARE), (snap_up(need.2 + SPARE)).min(mask.w), (snap_up(need.3 + SPARE)).min(mask.h));
+        let soon = ((need.0 - AHEAD).max(0), (need.1 - AHEAD).max(0), (need.2 + AHEAD).min(mask.w), (need.3 + AHEAD).min(mask.h));
         let Some(frame) = self.frame else {
             self.frame = Some(snug);
             return self.frame;
         };
-        if !(frame.0 <= need.0 && frame.1 <= need.1 && frame.2 >= need.2 && frame.3 >= need.3) {
+        if !(frame.0 <= soon.0 && frame.1 <= soon.1 && frame.2 >= soon.2 && frame.3 >= soon.3) {
             // Keep the old area too if that's cheap: someone walking back and forth then causes no resizes.
             let both = join(frame, snug);
             self.frame = Some(if area(both) <= 3 * area(snug) { both } else { snug });
@@ -68,6 +70,17 @@ impl Mask {
         let (c1, r1) = ((x1.max(0.0) / cell) as usize, (y1.max(0.0) / cell) as usize);
         let (c2, r2) = (((x2.max(0.0) / cell) as usize).min(self.cols - 1), ((y2.max(0.0) / cell) as usize).min(self.rows - 1));
         for r in r1..=r2 { self.cells[r * self.cols + c1..=r * self.cols + c2].fill(true); }
+    }
+
+    /// Forgets everything outside these areas. No areas means no limits.
+    pub fn keep(&mut self, areas: &[Tile]) {
+        if areas.is_empty() { return; }
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let cell = (c as i32 * CELL, r as i32 * CELL, (c as i32 + 1) * CELL, (r as i32 + 1) * CELL);
+                if !areas.iter().any(|a| cut(cell, *a).is_some()) { self.cells[r * self.cols + c] = false; }
+            }
+        }
     }
 
     pub fn with(&self, other: &Mask) -> Mask {
@@ -122,6 +135,17 @@ impl Mask {
         }
         tiles
     }
+}
+
+/// The parts of these tiles that lie inside the areas. No areas means no limits.
+pub fn clip(tiles: Vec<Tile>, areas: &[Tile]) -> Vec<Tile> {
+    if areas.is_empty() { return tiles; }
+    tiles.iter().flat_map(|t| areas.iter().filter_map(|a| cut(*t, *a))).collect()
+}
+
+fn cut(a: Tile, b: Tile) -> Option<Tile> {
+    let both = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (both.0 < both.2 && both.1 < both.3).then_some(both)
 }
 
 fn join(a: Tile, b: Tile) -> Tile { (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)) }
@@ -190,6 +214,20 @@ mod tests {
     #[test]
     fn nothing_on_screen_leaves_the_buffer_alone() {
         assert_eq!(Fit::default().next(&Mask::new(1920, 1080)), None);
+    }
+
+    #[test]
+    fn nothing_shows_on_a_monitor_that_is_closed() {
+        let open = [(0, 0, 1920, 1080), (3840, 0, 5760, 1080)];
+        let mut m = Mask::new(5760, 1080);
+        m.mark(1800.0, 500.0, 2100.0, 700.0);        // confetti flying over the edge
+        m.mark(2500.0, 500.0, 2600.0, 600.0);        // and some all the way over there
+        m.mark(3800.0, 500.0, 3900.0, 600.0);
+        m.keep(&open);
+        let shown = clip(m.tiles(), &open);
+        assert!(covers(&shown, 1919, 600) && covers(&shown, 3841, 550), "it still shows up to the very edge");
+        for x in 1920..3840 { assert!(!covers(&shown, x, 550), "and stops there"); }
+        assert_eq!(clip(vec![(0, 0, 5760, 1080)], &[]), vec![(0, 0, 5760, 1080)], "with every monitor open there's no limit");
     }
 
     #[test]

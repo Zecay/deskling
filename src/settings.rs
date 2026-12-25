@@ -90,7 +90,7 @@ pub struct Settings {
     pub ai_style: String,
     pub ai_address: String,
     /// Which corner or edge the talk bar sits at.
-    pub ai_spot: u8,
+    pub ai_place: bar::Place,
 }
 
 impl Default for Settings {
@@ -98,7 +98,7 @@ impl Default for Settings {
         Settings { nametags: true, keep_crew: true, closed_screens: Vec::new(), crew: Vec::new(), autostart: false, type_along: false, chatty: true, pause_menu: false, sounds: false, pins: Vec::new(), size: DEFAULT_SIZE,
                    skin: Skin::default(), tune: Tune::default(), menu: MenuLook::default(), phrases: Vec::new(), speech_mode: 0, lines: Default::default(), voice: false, voice_volume: 0.8, voice_overlap: true,
                    unleashed: false, custom_hat: String::new(), custom_glasses: String::new(),
-                   ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_spot: bar::DEFAULT_SPOT }
+                   ai: false, ai_source: String::new(), ai_site: String::new(), ai_picks: BTreeMap::new(), ai_allowed: Vec::new(), ai_model: String::new(), ai_style: String::new(), ai_address: String::new(), ai_place: bar::Place::default() }
     }
 }
 
@@ -238,7 +238,9 @@ pub fn load(path: &Path) -> Settings {
     }
     if let Some(v) = saved.get("ai") {
         flag(v, "on", &mut out.ai);
-        pick(v, "spot", bar::SPOTS, &mut out.ai_spot);
+        if let Some([x, y]) = v.get("place").and_then(Value::as_array).map(Vec::as_slice) {
+            if let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) { out.ai_place = bar::Place { x: x.clamp(0.0, 1.0) as f32, y: y.clamp(0.0, 1.0) as f32 }; }
+        }
         for (key, slot) in [("model", &mut out.ai_model), ("style", &mut out.ai_style), ("address", &mut out.ai_address), ("site", &mut out.ai_site)] {
             if let Some(t) = v.get(key).and_then(Value::as_str) { *slot = tidy(t); }
         }
@@ -314,7 +316,7 @@ pub fn save(path: &Path, s: &Settings) -> bool {
     let body = serde_json::to_string_pretty(&json!({
         "type_along": s.type_along, "chatty": s.chatty, "pause_menu": s.pause_menu, "sounds": s.sounds, "pins": s.pins,
         "size": s.size, "phrases": phrases, "speech_mode": s.speech_mode, "lines": lines, "voice": s.voice, "voice_volume": s.voice_volume, "voice_overlap": s.voice_overlap, "unleashed": s.unleashed, "nametags": s.nametags, "keep_crew": s.keep_crew, "closed_screens": s.closed_screens, "crew": crew, "custom_hat": s.custom_hat, "custom_glasses": s.custom_glasses,
-        "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "spot": s.ai_spot,
+        "ai": {"on": s.ai, "model": s.ai_model, "style": s.ai_style.trim(), "address": s.ai_address.trim(), "place": [s.ai_place.x, s.ai_place.y],
                "source": s.ai_source, "site": s.ai_site.trim(), "models": s.ai_picks, "allowed": s.ai_allowed},
         "look": {"custom": k.custom, "color": k.color, "color2": k.color2, "pattern": k.pattern, "hat": k.hat,
                  "glasses": k.glasses, "trail": k.trail, "glow": k.glow, "glow_power": k.glow_power, "hat_size": k.hat_size,
@@ -361,7 +363,7 @@ mod tests {
         s.nametags = false;
         s.closed_screens = vec![r"\\?\DISPLAY#ABC1234#5&1&0&UID1".into()];
         s.ai = true;
-        s.ai_spot = 5;
+        s.ai_place = bar::Place { x: 0.25, y: 0.75 };
         s.ai_model = "llama3.2:3b".into();
         s.ai_style = "a grumpy pirate".into();
         s.ai_address = "localhost:1234".into();

@@ -19,11 +19,11 @@ const WHAT_IS_THIS: &str = "What do you see on my screen?";
 
 /// What the user was about to do when something was missing.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Wanted { Listen, Look(String) }
+pub(super) enum Wanted { Listen, Look(String), Ask(String) }
 
 /// A card in the talk bar that asks for something, or explains what's missing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Notice { NeedsModel, NeedsOllama, Loading, MicBlocked, NoMic, MayHear, MayLook }
+pub(super) enum Notice { NeedsModel, NeedsOllama, OpenOllama, Opening, StayedShut, Loading, MicBlocked, NoMic, MayHear, MayLook }
 
 /// A picture of the screen that's being taken, and the question that goes with it.
 pub(super) struct Shot { text: String, front: String, done: Receiver<Option<Vec<u8>>> }
@@ -42,6 +42,8 @@ pub(super) struct Talk {
     notice: Option<Notice>,
     after: Option<Wanted>,
     shot: Option<Shot>,
+    offer: bool,                     // the bar just opened: if Ollama is closed, ask whether to open it
+    missed: f64,                     // until when the bar says it didn't catch that
     resume: bool,                    // carry on with it once it's clear which models there are
 }
 
@@ -78,8 +80,8 @@ impl App {
         self.note_front();
         if self.bar.is_none() {
             let c = win::cursor();
-            match Bar::new(self.ui, id, self.settings.ai_spot, win::work_area_at(c.0, c.1), &std::mem::take(&mut self.talk.draft)) {
-                Ok(b) => self.bar = Some(b),
+            match Bar::new(self.ui, id, self.settings.ai_place, win::work_area_at(c.0, c.1), &std::mem::take(&mut self.talk.draft)) {
+                Ok(b) => { self.bar = Some(b); self.talk.offer = true; }
                 Err(e) => { win::alert(&format!("Could not open the talk bar: {e}")); return; }
             }
         }
@@ -94,6 +96,7 @@ impl App {
         }
         let w = self.wish();
         self.ai.get_ready(&w);
+        if self.talk.offer && self.ai.known.local.is_empty() { self.ai.look(&w); }
         self.ai.warm_up(&settings::clean_name(&self.crew.brains[i].name), &self.settings.ai_style, &w);
     }
 
@@ -228,7 +231,11 @@ impl App {
     }
 
     fn missing_model(&self) -> Notice {
-        if matches!(self.ai.pulling, Some(Pull::Going { .. })) { Notice::Loading } else if self.ai.known.has_ollama() { Notice::NeedsModel } else { Notice::NeedsOllama }
+        if matches!(self.ai.pulling, Some(Pull::Going { .. })) { Notice::Loading }
+        else if self.ai.known.has_ollama() { Notice::NeedsModel }
+        else if self.ai.waking { Notice::Opening }
+        else if self.ai.can_wake(&self.wish()) { Notice::OpenOllama }
+        else { Notice::NeedsOllama }
     }
 
     // ---- the microphone -----------------------------------------------------------------
@@ -315,13 +322,16 @@ impl App {
 
     fn card(&self, n: Notice) -> Card {
         let looking = matches!(self.talk.after, Some(Wanted::Look(_)));
-        let what = if looking { "look at your screen" } else { "hear you" };
+        let what = match self.talk.after { Some(Wanted::Look(_)) => "look at your screen", Some(Wanted::Listen) => "hear you", _ => "answer you" };
         let doer = self.doer(looking);
         let (company, model) = doer.as_ref().map_or(("", ""), |d| (d.company.as_str(), d.model.as_str()));
         let mut progress = None;
         let (text, buttons): (String, &[&str]) = match n {
             Notice::NeedsModel => (format!("To {what}, they need a model that can do that. Gemma 4 can talk, listen and see. It's free, runs on your PC, and is a {} download.", ai::ALL_ROUND_SIZE), &["Download Gemma 4", "Not now"]),
             Notice::NeedsOllama => (format!("To {what}, they need a model that can do that. The free app Ollama runs one on your PC. Install it, then try again."), &["Get Ollama", "Not now"]),
+            Notice::OpenOllama => ("Ollama is installed, but it isn't open. They need it to think. Open it now?".into(), &["Open Ollama", "Not now"]),
+            Notice::Opening => ("Opening Ollama. This only takes a moment.".into(), &["Never mind"]),
+            Notice::StayedShut => ("Ollama didn't open. Try it from the Start menu, then ask again.".into(), &["Try again", "Close"]),
             Notice::Loading => match &self.ai.pulling {
                 Some(Pull::Going { done, total }) if *total > 0 => {
                     let gb = |b: u64| b as f64 / 1e9;
@@ -344,14 +354,15 @@ impl App {
         let Some(n) = self.talk.notice else { return };
         if button > 0 {
             if n == Notice::Loading { self.ai.stop_download(); }
-            self.talk.after = None;
-            self.show_card(None);
+            self.never_mind();
             return;
         }
         match n {
             Notice::NeedsModel => { self.ai.download(); self.show_card(Some(Notice::Loading)); }
             Notice::Loading if matches!(self.ai.pulling, Some(Pull::Failed(_))) => self.ai.download(),
             Notice::Loading => { self.talk.after = None; self.show_card(None); }
+            Notice::OpenOllama | Notice::StayedShut => { let w = self.wish(); self.ai.wake(&w); self.show_card(Some(Notice::Opening)); }
+            Notice::Opening => self.never_mind(),
             Notice::NeedsOllama => { win::open_page("https://ollama.com/download"); self.show_card(None); }
             Notice::MicBlocked => { win::open_page("ms-settings:privacy-microphone"); self.show_card(None); }
             Notice::NoMic => { win::open_page("ms-settings:sound"); self.show_card(None); }
@@ -365,11 +376,24 @@ impl App {
         }
     }
 
+    /// Puts the card away. What you typed goes back into the text box, so it isn't lost.
+    fn never_mind(&mut self) {
+        if let (Some(Wanted::Ask(text) | Wanted::Look(text)), Some(b)) = (self.talk.after.take(), &mut self.bar) { if b.text().is_empty() && text != WHAT_IS_THIS { b.set_text(&text); } }
+        self.show_card(None);
+    }
+
     /// Carries on with what the user wanted before the card came up.
     fn go_on(&mut self) {
+        // Ollama can be open and still have nothing to think with.
+        if matches!(self.talk.after, Some(Wanted::Ask(_))) && !self.wish().online() && self.ai.known.choose(&self.wish()).is_none() {
+            let n = self.missing_model();
+            self.show_card(Some(n));
+            return;
+        }
         match self.talk.after.take() {
             Some(Wanted::Listen) => self.talk.wants_ear = true,
             Some(Wanted::Look(text)) => self.ask(text, true),
+            Some(Wanted::Ask(text)) => self.ask(text, false),
             None => {}
         }
     }
@@ -381,7 +405,7 @@ impl App {
         while let Some(event) = self.ai.poll(&w) {
             match event {
                 ai::Event::Answer(a) => self.answered(a),
-                ai::Event::Heard(Ok(text)) => if !text.is_empty() { self.ask(text, false); },
+                ai::Event::Heard(Ok(text)) => if text.is_empty() { self.talk.missed = self.now + 4.0; } else { self.ask(text, false); },
                 ai::Event::Heard(Err(problem)) => {
                     self.deafen();
                     let coat = self.bar.as_ref().and_then(|b| self.index_of(b.buddy)).map_or([1.0; 4], |i| self.coat(i));
@@ -397,6 +421,10 @@ impl App {
                     self.talk.resume = true;
                 }
                 ai::Event::Pulled(false) => {}
+                ai::Event::Awake(up) => {
+                    if self.talk.notice == Some(Notice::Opening) { self.show_card(if up { None } else { Some(Notice::StayedShut) }); }
+                    if up { self.go_on(); }
+                }
             }
         }
         if self.bar.is_none() { return; }
@@ -409,7 +437,7 @@ impl App {
                     (Some(jpeg), Some(s)) => self.question(s.text, Some(Picture { jpeg: Arc::new(jpeg), front: s.front })),
                     (_, s) => {
                         let buddy = self.bar.as_ref().map_or(0, |b| b.buddy);
-                        self.answered(Answer { buddy, asked: s.map_or_else(String::new, |s| s.text), looked: true, result: Err("I couldn't take a picture of your screen.".into()), last: true });
+                        self.answered(Answer { buddy, asked: s.map_or_else(String::new, |s| s.text), looked: true, result: Err("I couldn't take a picture of your screen.".into()), last: true, asleep: false });
                     }
                 }
             }
@@ -424,6 +452,15 @@ impl App {
             }
             return;
         }
+        if self.talk.offer && self.ai.looked.is_some() && !self.ai.looking {
+            self.talk.offer = false;
+            if !w.online() && self.ai.known.local.is_empty() && self.ai.can_wake(&w) && self.talk.notice.is_none() {
+                self.show_card(Some(if self.ai.waking { Notice::Opening } else { Notice::OpenOllama }));
+            }
+        }
+        // Opened some other way, for example from the Start menu.
+        if self.talk.notice == Some(Notice::OpenOllama) && self.ai.looked.map_or(true, |t| t.elapsed() > LOOK_AGAIN) { self.ai.look(&w); }
+        if self.talk.notice == Some(Notice::OpenOllama) && self.ai.known.has_ollama() { self.show_card(None); self.go_on(); }
         if self.talk.notice == Some(Notice::Loading) { self.show_card(Some(Notice::Loading)); }      // it counts up
         if self.talk.resume && !self.ai.looking && !self.ai.connecting { self.talk.resume = false; self.go_on(); }
         let (mic, level) = self.ear_step();
@@ -432,7 +469,6 @@ impl App {
 
     /// Handles what was clicked and typed. False means the bar was closed.
     fn bar_inputs(&mut self) -> bool {
-        let cursor = win::cursor();
         for input in self.bar.as_mut().map(Bar::inputs).unwrap_or_default() {
             let Some(b) = &mut self.bar else { return false };
             match input {
@@ -452,11 +488,10 @@ impl App {
                     self.show_people(false);
                 }
                 Input::Button(i) => { b.focus(); self.press_card(i); }
-                Input::Press => b.pick_up(cursor),
-                Input::Release => if let Some(spot) = b.drop_it(win::work_area_at) {
+                Input::Release => if let Some(place) = b.drop_it(win::work_area_at) {
                     b.focus();
-                    if spot != self.settings.ai_spot {
-                        self.settings.ai_spot = spot;
+                    if place != self.settings.ai_place {
+                        self.settings.ai_place = place;
                         self.save_at = Some(Instant::now());
                     }
                 },
@@ -465,7 +500,7 @@ impl App {
                 Input::Idea(i) => { b.focus(); self.ask(bar::IDEAS[i].into(), false); }
                 // Esc backs out one step at a time.
                 Input::Escape if b.choosing() => self.show_people(false),
-                Input::Escape if b.has_card() => { self.talk.after = None; self.show_card(None); }
+                Input::Escape if b.has_card() => self.never_mind(),
                 Input::Escape if b.waiting.is_some() => { b.say(None); self.stop_answer(); }
                 Input::Escape if self.talk.ear.is_some() || self.talk.wants_ear => self.deafen(),
                 Input::Escape | Input::Close => { self.close_bar(true); return false; }
@@ -505,6 +540,7 @@ impl App {
             _ if waiting => "Thinking... Esc to stop".to_string(),
             _ if self.talk.wants_ear => "Getting ready to listen...".into(),
             Mic::Writing => "Writing down what you said...".into(),
+            Mic::On if self.now < self.talk.missed => "I didn't catch that. Say it again?".into(),
             Mic::On | Mic::Talking => format!("Listening. Just talk to {who}"),
             _ => format!("Ask {who} anything{online}"),
         };
@@ -516,6 +552,14 @@ impl App {
 
     /// Someone answered: say it, remember it, and do the trick if there was one.
     fn answered(&mut self, a: Answer) {
+        if a.asleep && self.ai.can_wake(&self.wish()) {      // one click fixes this, and then they answer after all
+            if let Some(b) = &mut self.bar { b.waiting = None; b.say(None); }
+            for b in self.crew.brains.iter_mut().filter(|b| b.listening) { let _ = b.act("idle"); }
+            self.talk.after = Some(if a.looked { Wanted::Look(a.asked) } else { Wanted::Ask(a.asked) });
+            let n = self.missing_model();
+            self.show_card(Some(n));
+            return;
+        }
         let coat = self.index_of(a.buddy).map_or([1.0; 4], |i| self.coat(i));
         let mut all = false;
         let empty = matches!(&a.result, Ok(r) if r.text.is_empty());

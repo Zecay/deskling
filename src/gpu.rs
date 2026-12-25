@@ -29,6 +29,11 @@ pub struct Instance {
 
 pub type Color = [f32; 4];
 
+/// Windows needs a moment before it can show a new image at all. This many frames it sits there unseen, then it takes over.
+const SETTLE: u8 = 2;
+/// The old image is kept this many frames after that, so Windows is surely done with it.
+const KEEP: u8 = 3;
+
 fn d2c(c: Color) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }
 pub fn pt(x: f32, y: f32) -> D2D_POINT_2F { D2D_POINT_2F { x, y } }
 
@@ -41,15 +46,17 @@ pub struct Gpu {
     pub width: u32,
     pub height: u32,
     pub present_ms: std::cell::Cell<f32>,
-    frame: Tile,                 // the part of the desktop the buffers cover
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
+    factory2: IDXGIFactory2,
     dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
-    root: IDCompositionVisual,
-    tiles: Vec<IDCompositionVisual>,   // windows onto the swap chain, one per busy area
-    shown: Vec<Tile>,
+    stage: IDCompositionVisual,  // everything Windows shows of the overlay
+    layer: Layer,                // what's being drawn
+    old: Option<Layer>,          // during a move: the one people still see
+    settle: u8,                  // frames until `layer` takes over from it
+    past: Vec<(Layer, u8)>,      // off the stage, and the frames until they can go
+    waiting: bool,               // `layer` is on the stage already, but unseen
     context1: Option<ID3D11DeviceContext1>,
     rtv: Option<ID3D11RenderTargetView>,
     sprite_vs: ID3D11VertexShader,
@@ -120,6 +127,47 @@ unsafe fn instance_buffer(d: &ID3D11Device, capacity: usize) -> Result<(ID3D11Bu
     Ok((buffer, view.unwrap()))
 }
 
+/// The two images the overlay is drawn on, one shown while the other is drawn.
+unsafe fn buffers(factory: &IDXGIFactory2, device: &ID3D11Device, width: u32, height: u32) -> Result<IDXGISwapChain1> {
+    factory.CreateSwapChainForComposition(device, &DXGI_SWAP_CHAIN_DESC1 {
+        Width: width, Height: height, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
+    }, None)
+}
+
+/// One image of a part of the desktop, and where Windows shows which bits of it.
+struct Layer {
+    frame: Tile,                       // the part of the desktop it covers
+    swap: IDXGISwapChain1,
+    root: IDCompositionVisual,
+    tiles: Vec<IDCompositionVisual>,   // windows onto the image, one per busy area
+    shown: Vec<Tile>,
+}
+
+impl Layer {
+    /// Show only these areas of it, from the next `Commit` on.
+    unsafe fn show(&mut self, dcomp: &IDCompositionDevice, areas: &[Tile]) -> Result<()> {
+        let (ox, oy) = (self.frame.0 as f32, self.frame.1 as f32);
+        self.root.SetOffsetX2(ox)?;
+        self.root.SetOffsetY2(oy)?;
+        while self.tiles.len() < areas.len() {
+            let v = dcomp.CreateVisual()?;
+            v.SetContent(&self.swap)?;
+            self.root.AddVisual(&v, true, None)?;
+            self.tiles.push(v);
+        }
+        for (i, v) in self.tiles.iter().enumerate() {
+            let r = areas.get(i).map_or(D2D_RECT_F::default(), |t| D2D_RECT_F { left: t.0 as f32 - ox, top: t.1 as f32 - oy, right: t.2 as f32 - ox, bottom: t.3 as f32 - oy });
+            v.SetClip2(&r)?;
+        }
+        self.shown = areas.to_vec();
+        Ok(())
+    }
+}
+
 unsafe fn text_format(f: &IDWriteFactory, family: &str, weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<IDWriteTextFormat> {
     f.CreateTextFormat(&HSTRING::from(family), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
 }
@@ -141,18 +189,13 @@ impl Gpu {
             let context: ID3D11DeviceContext = context.unwrap();
             let dxgi: IDXGIDevice = device.cast()?;
             let factory2: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width, Height: height, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-            };
-            let swap = factory2.CreateSwapChainForComposition(&device, &desc, None)?;
+            let swap = buffers(&factory2, &device, width, height)?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            target.SetRoot(&visual)?;
+            let stage = dcomp.CreateVisual()?;
+            target.SetRoot(&stage)?;
+            let layer = Layer { frame: (0, 0, width as i32, height as i32), swap, root: dcomp.CreateVisual()?, tiles: Vec::new(), shown: Vec::new() };
+            stage.AddVisual(&layer.root, true, None)?;
             dcomp.Commit()?;
 
             let src = include_str!("shaders.hlsl");
@@ -233,7 +276,7 @@ impl Gpu {
 
             let context1 = context.cast::<ID3D11DeviceContext1>().ok();
             let mut gpu = Gpu {
-                software: !hardware, width, height, present_ms: std::cell::Cell::new(0.0), frame: (0, 0, width as i32, height as i32), device, context, swap, dcomp, _target: target, root: visual, tiles: Vec::new(), shown: Vec::new(), context1, rtv: None, sprite_vs, sprite_ps,
+                software: !hardware, width, height, present_ms: std::cell::Cell::new(0.0), device, context, factory2, dcomp, _target: target, stage, layer, old: None, settle: 0, past: Vec::new(), waiting: false, context1, rtv: None, sprite_vs, sprite_ps,
                 shadow_vs, shadow_ps, glow_vs, glow_ps, glow_view: glow_view.unwrap(), sampler: sampler.unwrap(), instances, instance_view, atlas_view: atlas_view.unwrap(), constants: constants.unwrap(),
                 blend: blend.unwrap(), raster: raster.unwrap(), capacity, factory, d2d, brush, round, dwrite,
                 bubble_font, glyph_font, zzz_font, boom_font, menu_font, tag_font,
@@ -253,7 +296,7 @@ impl Gpu {
     }
 
     unsafe fn bind_targets(&mut self) -> Result<()> {
-        let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+        let back: ID3D11Texture2D = self.layer.swap.GetBuffer(0)?;
         let mut rtv = None;
         self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
         self.rtv = rtv;
@@ -275,28 +318,30 @@ impl Gpu {
         self.set_frame((0, 0, width as i32, height as i32))
     }
 
-    /// Move the buffers to cover this part of the desktop. Only reallocates if the size changed.
+    /// Cover this part of the desktop instead. Moving or resizing the image on screen would show it in the wrong place, or
+    /// not at all, for a frame. So there's a new one, and the old one stays in use until Windows is ready for it.
     pub fn set_frame(&mut self, f: Tile) -> Result<()> {
         let (w, h) = ((f.2 - f.0).max(1) as u32, (f.3 - f.1).max(1) as u32);
-        let same = (self.frame.2 - self.frame.0, self.frame.3 - self.frame.1) == (w as i32, h as i32);
-        self.frame = f;
-        self.shown.clear();
-        if same { return Ok(()); }
         unsafe {
             self.d2d.SetTarget(None);
             self.rtv = None;
-            self.context.OMSetRenderTargets(None, None);
-            self.context.ClearState();
-            self.context.Flush();
-            self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let layer = Layer { frame: f, swap: buffers(&self.factory2, &self.device, w, h)?, root: self.dcomp.CreateVisual()?, tiles: Vec::new(), shown: Vec::new() };
+            let last = std::mem::replace(&mut self.layer, layer);
+            if !self.settling() { self.old = Some(last); }
+            else if self.waiting { self.stage.RemoveVisual(&last.root)?; self.past.push((last, KEEP)); }      // nobody ever saw that one
+            self.settle = SETTLE;
+            self.waiting = false;
             self.bind_targets()
         }
     }
 
-    fn frame_size(&self) -> (f32, f32) { ((self.frame.2 - self.frame.0) as f32, (self.frame.3 - self.frame.1) as f32) }
+    /// The last move isn't done yet. Keep drawing, and don't move again until it is.
+    pub fn settling(&self) -> bool { self.settle > 0 || self.waiting }
+
+    fn frame_size(&self) -> (f32, f32) { ((self.layer.frame.2 - self.layer.frame.0) as f32, (self.layer.frame.3 - self.layer.frame.1) as f32) }
 
     fn base(&self) -> Matrix3x2 {
-        Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -self.frame.0 as f32, M32: -self.frame.1 as f32 }
+        Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -self.layer.frame.0 as f32, M32: -self.layer.frame.1 as f32 }
     }
 
     pub fn clear(&self) {
@@ -307,7 +352,7 @@ impl Gpu {
     pub fn clear_tiles(&self, tiles: &[Tile]) {
         let (Some(c), Some(rtv)) = (&self.context1, &self.rtv) else { self.clear(); return };
         if tiles.is_empty() { return; }
-        let (ox, oy, w, h) = (self.frame.0, self.frame.1, self.frame.2 - self.frame.0, self.frame.3 - self.frame.1);
+        let (ox, oy, w, h) = (self.layer.frame.0, self.layer.frame.1, self.layer.frame.2 - self.layer.frame.0, self.layer.frame.3 - self.layer.frame.1);
         let rects: Vec<RECT> = tiles.iter().map(|t| RECT { left: (t.0 - ox).clamp(0, w), top: (t.1 - oy).clamp(0, h), right: (t.2 - ox).clamp(0, w), bottom: (t.3 - oy).clamp(0, h) })
             .filter(|r| r.right > r.left && r.bottom > r.top).collect();
         if rects.is_empty() { return; }
@@ -316,25 +361,20 @@ impl Gpu {
 
     /// Tell Windows to composite only these areas of the overlay.
     pub fn show_tiles(&mut self, tiles: &[Tile]) -> Result<()> {
-        if tiles == self.shown.as_slice() { return Ok(()); }
-        let (ox, oy) = (self.frame.0 as f32, self.frame.1 as f32);
         unsafe {
-            self.root.SetOffsetX2(ox)?;
-            self.root.SetOffsetY2(oy)?;
-            while self.tiles.len() < tiles.len() {
-                let v = self.dcomp.CreateVisual()?;
-                v.SetContent(&self.swap)?;
-                self.root.AddVisual(&v, true, None)?;
-                self.tiles.push(v);
+            if self.settle > 0 {
+                let Some(old) = &mut self.old else { return Ok(()) };
+                if tiles == old.shown.as_slice() { return Ok(()); }
+                old.show(&self.dcomp, tiles)?;
+            } else {
+                if !self.waiting && tiles == self.layer.shown.as_slice() { return Ok(()); }
+                self.layer.show(&self.dcomp, tiles)?;
+                // The switch: both happen in the same moment, because they're in the same `Commit`.
+                self.waiting = false;
+                if let Some(old) = self.old.take() { self.stage.RemoveVisual(&old.root)?; self.past.push((old, KEEP)); }
             }
-            for (i, v) in self.tiles.iter().enumerate() {
-                let r = tiles.get(i).map_or(D2D_RECT_F::default(), |t| D2D_RECT_F { left: t.0 as f32 - ox, top: t.1 as f32 - oy, right: t.2 as f32 - ox, bottom: t.3 as f32 - oy });
-                v.SetClip2(&r)?;
-            }
-            self.dcomp.Commit()?;
+            self.dcomp.Commit()
         }
-        self.shown = tiles.to_vec();
-        Ok(())
     }
 
     /// Draw every buddy in two instanced calls: shadows, then sprites.
@@ -354,7 +394,7 @@ impl Gpu {
             c.Unmap(&self.instances, 0);
             c.Map(&self.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
             let (fw, fh) = self.frame_size();
-            std::ptr::copy_nonoverlapping([fw, fh, glow, 0.0, self.frame.0 as f32, self.frame.1 as f32, 0.0, 0.0].as_ptr(), mapped.pData as *mut f32, 8);
+            std::ptr::copy_nonoverlapping([fw, fh, glow, 0.0, self.layer.frame.0 as f32, self.layer.frame.1 as f32, 0.0, 0.0].as_ptr(), mapped.pData as *mut f32, 8);
             c.Unmap(&self.constants, 0);
             // Direct2D shares this device and changes its state, so everything is set again each frame.
             c.IASetInputLayout(None);
@@ -388,12 +428,38 @@ impl Gpu {
         Ok(())
     }
 
-    /// `now` skips the wait for the display, so a moved buffer and its new position reach Windows together.
-    pub fn present(&self, now: bool) -> Result<()> {
+    /// Hands the frame to Windows, and waits for the display.
+    pub fn present(&mut self) -> Result<()> {
         let began = std::time::Instant::now();
-        let result = unsafe { self.swap.Present(u32::from(!now), DXGI_PRESENT(0)).ok() };
+        let result = unsafe { if self.settle > 0 { self.present_both() } else { self.layer.swap.Present(1, DXGI_PRESENT(0)).ok() } };
+        self.past.retain_mut(|p| { p.1 -= 1; p.1 > 0 });
         self.present_ms.set(began.elapsed().as_secs_f32() * 1000.0);
         result
+    }
+
+    /// While a new image settles in, people see the same picture on the old one.
+    unsafe fn present_both(&mut self) -> Result<()> {
+        self.settle -= 1;
+        let (Some(old), to) = (&self.old, self.layer.frame) else { return Ok(()) };
+        let from = old.frame;
+        let (image, onto): (ID3D11Texture2D, ID3D11Texture2D) = (self.layer.swap.GetBuffer(0)?, old.swap.GetBuffer(0)?);
+        let mut rtv = None;
+        self.device.CreateRenderTargetView(&onto, None, Some(&mut rtv))?;
+        if let Some(r) = &rtv { self.context.ClearRenderTargetView(r, &[0.0; 4]); }
+        let (l, t, r, b) = (from.0.max(to.0), from.1.max(to.1), from.2.min(to.2), from.3.min(to.3));
+        if r > l && b > t {
+            let part = D3D11_BOX { left: (l - to.0) as u32, top: (t - to.1) as u32, front: 0, right: (r - to.0) as u32, bottom: (b - to.1) as u32, back: 1 };
+            self.context.CopySubresourceRegion(&onto, 0, (l - from.0) as u32, (t - from.1) as u32, 0, &image, 0, Some(&part));
+        }
+        self.layer.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+        if !self.waiting {
+            // One pixel in the corner is enough for Windows to load it.
+            self.layer.show(&self.dcomp, &[(to.0, to.1, to.0 + 1, to.1 + 1)])?;
+            self.stage.AddVisual(&self.layer.root, true, None)?;
+            self.dcomp.Commit()?;
+            self.waiting = true;
+        }
+        old.swap.Present(1, DXGI_PRESENT(0)).ok()
     }
 
     // ---- Direct2D helpers ---------------------------------------------------------
@@ -415,7 +481,7 @@ impl Gpu {
     /// Rotate what's drawn next around a point, until `unturn`.
     pub fn turn(&self, angle: f32, cx: f32, cy: f32) {
         let (c, s) = (angle.cos(), angle.sin());
-        let m = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s - self.frame.0 as f32, M32: cy - cx * s - cy * c - self.frame.1 as f32 };
+        let m = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s - self.layer.frame.0 as f32, M32: cy - cx * s - cy * c - self.layer.frame.1 as f32 };
         unsafe { self.d2d.SetTransform(&m); }
     }
 

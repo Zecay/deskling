@@ -22,14 +22,16 @@ pub struct Provider {
     pub ear: &'static str,
     /// Good first picks, the best one first. Any model that contains the text counts.
     pub first: &'static [&'static str],
+    /// The models that can look at pictures, for a service that doesn't say so itself. Empty when nobody knows.
+    pub sees: &'static [&'static str],
 }
 
 pub const PROVIDERS: [Provider; 5] = [
-    Provider { id: "claude", name: "Claude", company: "Anthropic", address: "https://api.anthropic.com/v1", keys: "https://platform.claude.com/settings/keys", start: "sk-ant-", ear: "", first: &["claude-opus-5-6", "claude-opus"] },
-    Provider { id: "openai", name: "ChatGPT", company: "OpenAI", address: "https://api.openai.com/v1", keys: "https://platform.openai.com/api-keys", start: "sk-", ear: "whisper-1", first: &["gpt-"] },
-    Provider { id: "gemini", name: "Gemini", company: "Google", address: "https://generativelanguage.googleapis.com/v1beta/openai", keys: "https://aistudio.google.com/apikey", start: "AIza", ear: "", first: &["gemini-flash-latest", "flash"] },
-    Provider { id: "groq", name: "Groq", company: "Groq", address: "https://api.groq.com/openai/v1", keys: "https://console.groq.com/keys", start: "gsk_", ear: "whisper-large-v3-turbo", first: &["llama-4", "llama", "gpt-oss"] },
-    Provider { id: "openrouter", name: "OpenRouter", company: "OpenRouter", address: "https://openrouter.ai/api/v1", keys: "https://openrouter.ai/keys", start: "sk-or-", ear: "", first: &["openrouter/auto"] },
+    Provider { id: "claude", name: "Claude", company: "Anthropic", address: "https://api.anthropic.com/v1", keys: "https://platform.claude.com/settings/keys", start: "sk-ant-", ear: "", first: &["claude-opus-5-6", "claude-opus"], sees: &[] },
+    Provider { id: "openai", name: "ChatGPT", company: "OpenAI", address: "https://api.openai.com/v1", keys: "https://platform.openai.com/api-keys", start: "sk-", ear: "whisper-1", first: &["gpt-"], sees: &[] },
+    Provider { id: "gemini", name: "Gemini", company: "Google", address: "https://generativelanguage.googleapis.com/v1beta/openai", keys: "https://aistudio.google.com/apikey", start: "AIza", ear: "", first: &["gemini-flash-latest", "flash"], sees: &[] },
+    Provider { id: "groq", name: "Groq", company: "Groq", address: "https://api.groq.com/openai/v1", keys: "https://console.groq.com/keys", start: "gsk_", ear: "whisper-large-v3-turbo", first: &["gpt-oss-120b", "gpt-oss", "qwen3.8", "qwen"], sees: &["qwen3.8", "vision"] },
+    Provider { id: "openrouter", name: "OpenRouter", company: "OpenRouter", address: "https://openrouter.ai/api/v1", keys: "https://openrouter.ai/keys", start: "sk-or-", ear: "", first: &["openrouter/auto"], sees: &[] },
 ];
 
 /// Any other service that speaks the same language as OpenAI, at an address you type in.

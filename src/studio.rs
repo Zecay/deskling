@@ -681,7 +681,7 @@ impl Ui<'_> {
 
 #[derive(Default)]
 pub struct Out {
-    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub paste_key: bool, pub remove_key: bool, pub download: bool, pub stop_download: bool, pub open: Option<&'static str>,
+    pub changed: bool, pub close: bool, pub try_menu: bool, pub add: usize, pub remove_all: bool, pub test_voice: bool, pub quit: bool, pub talk: bool, pub paste_key: bool, pub remove_key: bool, pub download: bool, pub stop_download: bool, pub wake: bool, pub open: Option<&'static str>,
     pub import: Option<Slot>, pub delete: Option<(Slot, String)>,
 }
 
@@ -1348,7 +1348,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     let k = ui.k;
     if ui.input.pressed { *focus = None; }
     ui.begin("");
-    ui.toggle("AI chat", "Talk to your buddies, and they talk back", &mut s.ai);
+    ui.toggle("AI chat (beta)", "Talk to your buddies, and they talk back. It's new, so expect a bug here and there", &mut s.ai);
     if !s.ai {
         ui.row(0.0);
         ui.para("Type or speak to one buddy or all of them, and they answer in a speech bubble. They can dance, jump, draw a heart or come over when you ask.");
@@ -1365,6 +1365,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     let bad_address = !online && !s.ai_address.trim().is_empty() && Endpoint::parse(&s.ai_address).is_none();
     let (color, status) = if online {
         if let Some(why) = &ai.account_problem { (BAD, why.clone()) }
+        else if let Some(why) = &ai.last_problem { (BAD, why.clone()) }
         else if let Some((_, m)) = &picked { (GOOD, format!("{name} is connected and answers with {m}")) }
         else if ai.connecting { (WAIT, format!("Connecting to {name}...")) }
         else if w.source == accounts::OTHER && accounts::site(&w.source, &w.address).is_none() { (WAIT, "Type your service's address below".into()) }
@@ -1376,6 +1377,8 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
         }
         else if let Some(a) = servers.first() { (WAIT, format!("{} is running, but has no models yet", a.name)) }
         else if ai.looked.is_none() { (WAIT, "Looking for a model app...".to_string()) }
+        else if ai.waking { (WAIT, "Opening Ollama...".to_string()) }
+        else if ai.can_wake(&w) { (WAIT, "Ollama is installed, but it isn't open".to_string()) }
         else { (WAIT, "No model app is running yet".to_string()) };
     light_row(ui, &status, color);
     if count > 0 {
@@ -1426,8 +1429,8 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
     if !online && count == 0 && !bad_address {
         ui.begin("Get started");
         ui.y += 6.0 * k;
-        let ollama = ai.known.has_ollama();
-        let steps: &[&str] = if ollama { &["Ollama is running. All it needs is a model.", "Gemma 4 is a good first one: it can talk, listen and see."] } else { &["Install Ollama. It's free and runs AI models on your PC.", "Leave it open. This page notices it by itself.", "Then download a model right here with one button."] };
+        let (ollama, closed) = (ai.known.has_ollama(), ai.can_wake(&w));
+        let steps: &[&str] = if closed { &["Open Ollama. It's already on this PC.", "This page notices it by itself."] } else if ollama { &["Ollama is running. All it needs is a model.", "Gemma 4 is a good first one: it can talk, listen and see."] } else { &["Install Ollama. It's free and runs AI models on your PC.", "Leave it open. This page notices it by itself.", "Then download a model right here with one button."] };
         for (n, step) in steps.iter().enumerate() {
             let y = ui.y;
             ui.y += 34.0 * k;
@@ -1435,7 +1438,7 @@ fn page_ai(ui: &mut Ui, s: &mut Settings, ai: &Ai, focus: &mut Option<Field>, al
             ui.text(&format!("{}", n + 1), &ui.f.center, ui.x, y + 4.0 * k, 24.0 * k, 24.0 * k, ACCENT_HI);
             ui.text(step, &ui.f.body, ui.x + 36.0 * k, y + 6.0 * k, ui.w - 36.0 * k, 22.0 * k, INK);
         }
-        if ollama { download(ui, ai, out); } else {
+        if ollama { download(ui, ai, out); } else if closed { out.wake |= !ai.waking && ui.buttons(&["Open Ollama"], true).is_some(); } else {
             match ui.buttons(&["Get Ollama", "Get LM Studio"], true) {
                 Some(0) => out.open = Some("https://ollama.com/download"),
                 Some(_) => out.open = Some("https://lmstudio.ai/download"),
@@ -1528,6 +1531,7 @@ fn senses(ui: &mut Ui, s: &mut Settings, ai: &Ai, w: &ai::Wish, out: &mut Out) {
     }
     let missing = ears.is_none() || eyes.is_none();
     if (missing && ai.known.can_hear(w) != Can::Here && ai.known.has_ollama()) || ai.pulling.as_ref().is_some_and(|p| *p != Pull::Done) { download(ui, ai, out); }
+    else if missing && ai.can_wake(w) { out.wake |= !ai.waking && ui.buttons(&["Open Ollama to run one on your PC"], false).is_some(); }
     else if missing && !ai.known.has_ollama() && ui.buttons(&["Get Ollama to run one on your PC"], false).is_some() { out.open = Some("https://ollama.com/download"); }
     ui.end();
 }

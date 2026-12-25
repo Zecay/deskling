@@ -72,15 +72,17 @@ Open it from the menu, or launch the `.exe` again while it's running.
 
 ## Talk to them
 
+> **This is a beta.** It's new and works with many different models and services, so there may be a lot of bugs. If something goes wrong, please [open an issue](https://github.com/Zecay/deskling/issues).
+
 1. Install [Ollama](https://ollama.com/download). It's free and runs AI models on your PC.
-2. Turn on **Studio > AI chat**. Deskling finds Ollama by itself.
+2. Turn on **Studio > AI chat**. Deskling finds Ollama by itself, and offers to open it when it's closed.
 3. Press **Download Gemma 4** (4.6 GB). It can talk, listen and see.
 
 Any other chat model in Ollama or [LM Studio](https://lmstudio.ai/download) works for typing. A small one like Llama 3.2 3B (about 2 GB) is lighter.
 
 <p align="center"><img src="docs/screenshots/talk.png" width="560" alt="The talk bar after asking everyone a question, with an answer from each of three buddies"></p>
 
-Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar to whichever corner you like.
+Press **Ctrl+Alt+Shift+T** to open the talk bar, or right-click a buddy and choose **Play > Talk**. Drag the bar anywhere you like, and it opens there next time.
 
 - **Speak:** press the microphone button or **Ctrl+Alt+Shift+V** and just talk. A short pause sends it, and it keeps listening for your next line.
 - **Pick who:** click the picture on the left to choose one buddy or everyone. Starting with a name works too, like "Pink, come here".

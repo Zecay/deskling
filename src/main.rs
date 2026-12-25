@@ -20,6 +20,7 @@ mod logo;
 mod mcp;
 mod menu;
 mod net;
+mod ollama;
 mod paint;
 mod props;
 mod scene;

@@ -102,6 +102,7 @@ impl Crew {
         }
         self.keep_apart(dt);
         self.climb();
+        for b in &mut self.brains { b.stay_inside(&self.world); }
     }
 
     fn deliver(&mut self, i: usize) {
@@ -306,6 +307,25 @@ pub mod tests {
         b.x = x;
         b.y = y;
         b.drop_off();
+    }
+
+    #[test]
+    fn a_huge_crowd_never_spills_onto_a_closed_monitor() {
+        // The monitor in the middle is closed.
+        let mut t = Town::new(&(0..600).map(|i| if i % 2 == 0 { 40.0 + i as f64 * 3.0 } else { 3880.0 + i as f64 * 3.0 }).collect::<Vec<_>>());
+        t.rooms = vec![(0.0, 0.0, 1920.0, 1080.0), (3840.0, 0.0, 5760.0, 1080.0)];
+        t.ground = vec![FLOOR, Platform { key: 1, x1: 3840.0, x2: 5760.0, ..FLOOR }];
+        for (i, b) in t.crew.brains.iter_mut().enumerate() {
+            if i % 2 == 1 { b.plat = Some(t.ground[1]); }
+            if i % 5 == 0 { b.knock(if i % 2 == 0 { 9000.0 } else { -9000.0 }, -2500.0, ""); }     // straight at the closed one
+        }
+        for _ in 0..40 {
+            t.run(0.5);
+            for b in &t.crew.brains {
+                let half = crate::brain::HALF_W * b.unit;
+                assert!(t.rooms.iter().any(|r| b.x - half >= r.0 - 0.01 && b.x + half <= r.2 + 0.01), "buddy {} is at {} ({:?})", b.id, b.x, b.mode);
+            }
+        }
     }
 
     #[test]

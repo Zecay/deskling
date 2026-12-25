@@ -460,6 +460,10 @@ impl App {
         self.rooms = screens::rooms(&self.monitors, &self.settings.closed_screens);
         if self.rooms.is_empty() { self.rooms.push(self.bounds); }
         self.crew.world.rooms.clone_from(&self.rooms);
+        if let Some(s) = &mut self.screen {
+            let all = screens::open(&self.monitors, &self.settings.closed_screens).len() == self.monitors.len();
+            s.scene.set_rooms(if all { &[] } else { &self.rooms }, self.monitors.iter().map(|m| m.area).collect());
+        }
         self.next_platforms = 0.0;
         for b in &mut self.crew.brains {
             if b.started && !self.rooms.iter().any(|r| room_gap(r, b.x, b.y) < 1.0) { b.drop_in(&self.rooms); }
@@ -886,6 +890,7 @@ impl App {
         if out.remove_key { self.remove_key(); }
         if out.download { self.ai.download(); }
         if out.stop_download { self.ai.stop_download(); }
+        if out.wake { let w = self.settings.wish(); self.ai.wake(&w); }
         if wish(&self.settings) != before { self.source_changed(); }
         if self.settings.closed_screens != closed { self.refresh_rooms(); }
         if !self.settings.ai && (self.bar.is_some() || self.ai.busy()) {
@@ -1182,7 +1187,6 @@ impl App {
         let b = win::virtual_screen();
         self.bounds = (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64);
         self.monitors = screens::named();
-        self.refresh_rooms();
         self.close_menu();
         self.end_select(true);
         if let Some(b) = &mut self.bar {
@@ -1195,6 +1199,7 @@ impl App {
             let resized = s.gpu.as_mut().map_or(Ok(()), |g| g.resize((b.2 - b.0).max(1) as u32, (b.3 - b.1).max(1) as u32));
             if resized.is_err() { self.lose_gpu(); }
         }
+        self.refresh_rooms();
     }
 
     // ---- graphics resets --------------------------------------------------------------

@@ -7,11 +7,11 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1PathGeometry};
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, IDWriteTextLayout};
 
-use crate::brain::{Brain, Event, InkStyle, Mode, Rng};
+use crate::brain::{Brain, Event, InkStyle, Mode, Rng, Room};
 use crate::gpu::{pt, Color, Gpu, Instance};
 use crate::menu::{self, Marquee, Wheel};
 use crate::props::{Prop, PropEvent, Props};
-use crate::region::{Fit, Mask};
+use crate::region::{clip, Fit, Mask, Tile};
 use crate::settings::{clean_name, Skin};
 use crate::shapes;
 use crate::sprites;
@@ -121,12 +121,19 @@ pub struct Scene {
     shown: Vec<Instance>,
     changed: bool,
     drawn: [Mask; 2],            // what each of the two swap chain buffers has on it, newest first
+    recent: [Mask; LAG],         // the frames before this one, in case one of them is still on screen
     fit: Fit,
+    rooms: Vec<Tile>,            // where anything may show, empty when that's everywhere
+    screens: Vec<Tile>,
+    limits: Vec<Tile>,           // the same for the last frame, with the menu's monitor added while it's open
     lively: bool,                // the last frame had effects, so one more is needed to erase them
 }
 
 #[derive(Clone, Copy)]
 enum Job { Rocket(f32), Star(f32, f32) }
+
+/// How many frames Windows may be behind before a buddy could be cut off.
+const LAG: usize = 4;
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
 
@@ -137,7 +144,9 @@ impl Scene {
             rng: Rng::new(0x5EED), views: HashMap::new(), particles: Vec::new(), rings: Vec::new(), ink: HashMap::new(), ink_order: Vec::new(),
             texts: Vec::new(), scheduled: Vec::new(), snow_until: 0.0, next_drop: HashMap::new(), instances: Vec::new(), shown: Vec::new(), changed: true,
             drawn: [Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1), Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1)],
+            recent: std::array::from_fn(|_| Mask::new(1, 1)),
             fit: Fit::default(),
+            rooms: Vec::new(), screens: Vec::new(), limits: Vec::new(),
             lively: true,
         }
     }
@@ -151,6 +160,20 @@ impl Scene {
         // New buffers: nothing is known about them, so the next two frames clear everything.
         self.drawn = [Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1), Mask::full(bounds.2 - bounds.0, bounds.3 - bounds.1)];
         self.fit = Fit::default();
+    }
+
+    /// With a monitor closed, nothing at all is drawn there: not a spark, not half a speech bubble.
+    pub fn set_rooms(&mut self, rooms: &[Room], screens: Vec<(i32, i32, i32, i32)>) {
+        let (ox, oy) = (self.vx as i32, self.vy as i32);
+        self.rooms = rooms.iter().map(|r| (r.0 as i32 - ox, r.1 as i32 - oy, r.2 as i32 - ox, r.3 as i32 - oy)).collect();
+        self.screens = screens.into_iter().map(|a| (a.0 - ox, a.1 - oy, a.2 - ox, a.3 - oy)).collect();
+        self.changed = true;
+    }
+
+    /// The area around this point that speech bubbles and name tags have to fit in.
+    fn around(&self, x: f32, y: f32) -> (f32, f32, f32, f32) {
+        let gap = |t: &Tile| (t.0 as f32 - x).max(x - t.2 as f32).max(0.0) + (t.1 as f32 - y).max(y - t.3 as f32).max(0.0);
+        self.rooms.iter().min_by(|a, b| gap(a).total_cmp(&gap(b))).map_or((0.0, 0.0, self.vw, self.vh), |t| (t.0 as f32, t.1 as f32, t.2 as f32, t.3 as f32))
     }
 
     /// The graphics device is gone. Drop everything that belonged to it; the rest is redrawn on the new one.
@@ -204,7 +227,8 @@ impl Scene {
             }
             if let Some(bubble) = &v.bubble {
                 let (w, h) = (bubble.w + 18.0 * ui, bubble.h + 18.0 * ui);
-                let left = (cx - w / 2.0).max(4.0).min(self.vw - w - 4.0);
+                let (l, _, r, _) = self.around(cx, feet);
+                let left = (cx - w / 2.0).min(r - w - 4.0).max(l + 4.0);
                 let spare = 24.0 * ui;
                 let (top, bottom) = if b.on_ceiling() { (feet, feet + 2.0 * u + 8.0 * ui + h) } else { (feet - 12.0 * u - 8.0 * ui - h, feet - 10.0 * u) };
                 m.mark(left.min(cx) - spare, top - spare, (left + w).max(cx) + spare, bottom + spare);
@@ -460,7 +484,8 @@ impl Scene {
                 self.add(p);
             },
             "fireworks" => for i in 0..5 {
-                let rx = (x + self.r(-450.0, 450.0) * ui).max(40.0).min(self.vw - 40.0);
+                let (l, _, r, _) = self.around(x, y);
+                let rx = (x + self.r(-450.0, 450.0) * ui).max(l + 40.0).min(r - 40.0);
                 self.scheduled.push((now + i as f64 * 0.35, Job::Rocket(rx)));
             },
             "hearts" => for _ in 0..14 {
@@ -722,7 +747,8 @@ impl Scene {
                 let (cx, feet) = ((x - ox).round() as f32, (y - oy - lift).round() as f32);
                 let gap = clear * u as f32 + 5.0 * ui;
                 let top = if upside { feet + gap } else { feet - sprites::H as f32 * u as f32 - gap - h };
-                self.tags.push(TagSpot { id: b.id, x: (cx - w / 2.0).min(self.vw - w - 4.0).max(4.0).round(), y: top.min(self.vh - h - 4.0).max(4.0).round(), w, h });
+                let (l, t, r, b2) = self.around(cx, feet);
+                self.tags.push(TagSpot { id: b.id, x: (cx - w / 2.0).min(r - w - 4.0).max(l + 4.0).round(), y: top.min(b2 - h - 4.0).max(t + 4.0).round(), w, h });
             }
         }
         // A held buddy draws above the crowd.
@@ -736,16 +762,28 @@ impl Scene {
         if wheel.is_none() && marquee.is_none() && !busy && !self.lively { return Ok(false); }
 
         // A buffer only ever has paint where it was last drawn, so that's all there is to wipe.
-        let now_mask = self.covered(brains, props, wheel.is_some() || marquee.is_some());
-        let moved = self.fit.next(&now_mask);
+        let mut limits = if marquee.is_some() { Vec::new() } else { self.rooms.clone() };
+        if let (Some(w), false) = (wheel, limits.is_empty()) {      // you can open the menu anywhere
+            let (x, y) = ((w.x - ox as f32) as i32, (w.y - oy as f32) as i32);
+            limits.extend(self.screens.iter().find(|t| t.0 <= x && x < t.2 && t.1 <= y && y < t.3));
+        }
+        if limits != self.limits {      // whatever was painted where nobody could see it must not turn up now
+            let (w, h) = (self.vw as i32, self.vh as i32);
+            self.drawn = [Mask::full(w, h), Mask::full(w, h)];
+            self.limits = limits;
+        }
+        let mut now_mask = self.covered(brains, props, wheel.is_some() || marquee.is_some());
+        now_mask.keep(&self.limits);
+        let moved = if gpu.settling() { None } else { self.fit.next(&now_mask) };
         if let Some(frame) = moved {
             gpu.set_frame(frame)?;
             let (w, h) = (self.vw as i32, self.vh as i32);
             self.drawn = [Mask::full(w, h), Mask::full(w, h)];    // the buffers' old contents no longer line up
         }
         gpu.clear_tiles(&now_mask.with(&self.drawn[1]).tiles());
-        // The frame on screen stays visible until this one replaces it.
-        if moved.is_none() { gpu.show_tiles(&now_mask.with(&self.drawn[0]).tiles())?; }
+        // Windows can be a few frames behind, so whatever they needed stays visible too.
+        let visible = clip(self.recent.iter().fold(now_mask.clone(), |all, m| all.with(m)).tiles(), &self.limits);
+        gpu.show_tiles(&visible)?;
         gpu.begin();
         for id in &self.ink_order {
             let Some(s) = self.ink.get_mut(id) else { continue };
@@ -784,7 +822,7 @@ impl Scene {
         }
         let mut speaking: Vec<(&Brain, &View)> = brains.iter().filter_map(|b| self.views.get(&b.id).filter(|v| v.bubble.is_some()).map(|v| (b, v))).collect();
         speaking.sort_by(|a, b| b.1.bubble.as_ref().unwrap().start.total_cmp(&a.1.bubble.as_ref().unwrap().start));
-        for (b, v) in speaking.into_iter().take(MAX_BUBBLES).rev() { draw_bubble(gpu, v, b, ox as f32, oy as f32, self.vw, self.ui, now, alpha)?; }
+        for (b, v) in speaking.into_iter().take(MAX_BUBBLES).rev() { draw_bubble(gpu, v, b, ox as f32, oy as f32, self.around((b.x - ox) as f32, (b.y - oy) as f32), self.ui, now, alpha)?; }
         if let Some(w) = wheel {
             for b in brains.iter().filter(|b| w.group.binary_search(&b.id).is_ok()) {
                 let u = b.unit as f32;
@@ -804,11 +842,12 @@ impl Scene {
             menu::draw_marquee(gpu, m, ox as f32, oy as f32, self.ui)?;
         }
         gpu.end()?;
-        gpu.present(moved.is_some())?;
-        if moved.is_some() { gpu.show_tiles(&now_mask.tiles())?; }
+        gpu.present()?;
+        self.recent.rotate_right(1);
+        self.recent[0] = now_mask.clone();
         self.drawn.swap(0, 1);
         self.drawn[0] = now_mask;
-        self.lively = busy || wheel.is_some() || marquee.is_some();
+        self.lively = busy || wheel.is_some() || marquee.is_some() || gpu.settling();
         std::mem::swap(&mut self.shown, &mut self.instances);
         self.changed = false;
         Ok(true)
@@ -1052,7 +1091,7 @@ fn draw_particle(gpu: &Gpu, p: &Particle, ui: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, vw: f32, ui: f32, now: f64, alpha: f64) -> windows::core::Result<()> {
+fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, (left, _, right, _): (f32, f32, f32, f32), ui: f32, now: f64, alpha: f64) -> windows::core::Result<()> {
     let bubble = v.bubble.as_ref().unwrap();
     let u = b.unit as f32;
     let cx = lerp(v.last.0, v.cur.0, alpha) as f32 - ox;
@@ -1061,7 +1100,7 @@ fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, vw: f32, ui: f3
     let bottom = if under { feet + 2.0 * u } else { feet - sprites::H as f32 * u - 2.0 * u };
     let (pad, r, tail) = (9.0 * ui, 11.0 * ui, 8.0 * ui);
     let (w, h) = (bubble.w + 2.0 * pad, bubble.h + 2.0 * pad);
-    let x1 = (cx - w / 2.0).max(4.0).min(vw - w - 4.0);
+    let x1 = (cx - w / 2.0).min(right - w - 4.0).max(left + 4.0);
     let (y1, y2) = if under { (bottom + tail, bottom + tail + h) } else { (bottom - tail - h, bottom - tail) };
     let base = if under { y1 + 1.0 } else { y2 - 1.0 };
     let t = (((now - bubble.start) / 0.22).min(1.0)) as f32;
@@ -1089,4 +1128,19 @@ fn draw_bubble(gpu: &Gpu, v: &View, b: &Brain, ox: f32, oy: f32, vw: f32, ui: f3
         gpu.draw_layout(&l, lx, ly, INK);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubbles_and_tags_stay_on_open_monitors() {
+        let mut s = Scene::new((-1920, 0, 3840, 1080), 1.0);
+        assert_eq!(s.around(1000.0, 500.0), (0.0, 0.0, 5760.0, 1080.0), "no limits while every monitor is open");
+        let all = vec![(-1920, 0, 0, 1080), (0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        s.set_rooms(&[(-1920.0, 0.0, 0.0, 1080.0), (1920.0, 0.0, 3840.0, 1080.0)], all);
+        assert_eq!(s.around(1900.0, 900.0), (0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(s.around(3850.0, 900.0), (3840.0, 0.0, 5760.0, 1080.0));
+    }
 }

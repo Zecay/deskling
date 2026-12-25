@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::accounts::{self, Key};
 use crate::ear;
 use crate::net::{self, base64, here, Body, Dialect, Endpoint, Place, Response, Trouble};
+use crate::ollama;
 
 /// Where the well-known model apps listen.
 const KNOWN: [(u16, &str); 5] = [(11434, "Ollama"), (1234, "LM Studio"), (8080, "Local server"), (1337, "Jan"), (5001, "KoboldCpp")];
@@ -23,8 +24,16 @@ const ONLINE_FOR: Duration = Duration::from_secs(90);
 /// Model apps unload a model after about five quiet minutes, and a full PC pushes it out of memory even sooner.
 const STILL_LOADED: Duration = Duration::from_secs(60);
 const MAX_TOKENS: u32 = 700;
-/// Online models may think first, and that counts too.
-const ONLINE_TOKENS: u32 = 4000;
+/// Online models may think first, and that counts too. Some services hold the whole amount against your limit up front,
+/// so the first try is modest, and only a model that really needs more gets it.
+const ONLINE_TOKENS: u32 = 1000;
+const ROOMY_TOKENS: u32 = 4000;
+/// Asked to wait no longer than this, they just wait and ask again.
+const PATIENCE: u32 = 8;
+/// How many other models are tried when the first pick doesn't work.
+const SPARES: usize = 2;
+/// Ollama needs a moment to start.
+const WAKE_FOR: Duration = Duration::from_secs(45);
 const MAX_MODELS: usize = 60;
 pub const MAX_REPLY: usize = 600;
 pub const REMEMBER: usize = 12;                        // messages each buddy keeps in mind
@@ -48,7 +57,9 @@ pub struct Server { pub name: String, pub at: Place, pub models: Vec<Model> }
 /// Models that can't hold a conversation.
 fn chats(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    !["embed", "bge-", "whisper", "tts", "rerank", "minilm", "transcribe", "dall-e", "image", "moderation", "realtime", "-audio", "sora", "veo", "imagen", "guard", "davinci", "babbage", "instruct-", "aqa", "live-", "orpheus", "parakeet"].iter().any(|w| m.contains(w))
+    !["embed", "bge-", "whisper", "tts", "rerank", "minilm", "transcribe", "dall-e", "image", "moderation", "realtime", "-audio", "sora", "veo", "imagen", "guard", "davinci", "babbage", "instruct-", "aqa", "live-", "orpheus", "parakeet",
+        "codex", "deep-research", "computer-use", "-search", "robotics", "lyria", "translate"].iter().any(|w| m.contains(w))
+        && !(m.contains("-pro") && ["gpt-", "o1", "o3", "o4"].iter().any(|w| m.starts_with(w)))      // those need another way of asking
 }
 
 fn only_hears(model: &str) -> bool { let m = model.to_ascii_lowercase(); m.contains("whisper") || m.contains("parakeet") }
@@ -105,6 +116,22 @@ fn look(address: &str) -> Vec<Server> {
     asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
 }
 
+/// The models you can talk to from a service's list, the best first pick in front.
+fn sorted(source: &str, list: &Value) -> Vec<Model> {
+    let mut found: Vec<(i64, String, Option<bool>)> = list["data"].as_array().into_iter().flatten().filter_map(|m| {
+        let id = m["id"].as_str().map(|id| id.strip_prefix("models/").unwrap_or(id)).filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control) && chats(id))?;
+        let sees = m["architecture"]["input_modalities"].as_array().map(|a| a.iter().any(|x| x == "image"));
+        Some((m["created"].as_i64().unwrap_or(0), id.to_string(), sees))
+    }).collect();
+    // Newest first when it says so. Otherwise its own order is usually the sensible one.
+    let (first, eyes) = accounts::provider(source).map_or((&[][..], &[][..]), |p| (p.first, p.sees));
+    found.sort_by_key(|m| (first.iter().position(|want| m.1.contains(want)).unwrap_or(first.len()), std::cmp::Reverse(m.0)));
+    found.into_iter().take(MAX_MODELS).map(|(_, id, sees)| {
+        let sees = if eyes.is_empty() { sees } else { Some(eyes.iter().any(|e| id.contains(e))) };
+        Model { id, sees, hears: false }
+    }).collect()
+}
+
 /// Asks an online service which models your account can use. This is also how a new key is checked.
 fn look_online(source: &str, address: &str) -> Result<Server, Trouble> {
     let site = accounts::site(source, address).ok_or_else(|| Trouble::Refused("that isn't a full https:// address".into()))?;
@@ -112,19 +139,10 @@ fn look_online(source: &str, address: &str) -> Result<Server, Trouble> {
     let path = if site.dialect == Dialect::Claude { "/models?limit=100" } else { "/models" };
     let at = Place::Away(site);
     let r = at.send(path, Body::None, key.as_ref(), Duration::from_secs(20), &AtomicBool::new(false))?;
-    if r.status != 200 { return Err(Trouble::Refused(error_text(&r.body))); }
+    if r.status != 200 { return Err(trouble(&r)); }
     let list: Value = serde_json::from_slice(&r.body).map_err(|_| Trouble::Refused("it sent something unreadable".into()))?;
-    let mut found: Vec<(i64, String, Option<bool>)> = list["data"].as_array().into_iter().flatten().filter_map(|m| {
-        let id = m["id"].as_str().map(|id| id.strip_prefix("models/").unwrap_or(id)).filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control) && chats(id))?;
-        let sees = m["architecture"]["input_modalities"].as_array().map(|a| a.iter().any(|x| x == "image"));
-        Some((m["created"].as_i64().unwrap_or(0), id.to_string(), sees))
-    }).collect();
-    // Newest first when it says so. Otherwise its own order is usually the sensible one.
-    found.sort_by_key(|m| std::cmp::Reverse(m.0));
-    let first = accounts::provider(source).map_or(&[][..], |p| p.first);
-    if let Some(i) = first.iter().find_map(|want| found.iter().position(|m| m.1.contains(want))) { let best = found.remove(i); found.insert(0, best); }
-    if found.is_empty() { return Err(Trouble::Refused("it has no models you can talk to".into())); }
-    let models = found.into_iter().take(MAX_MODELS).map(|(_, id, sees)| Model { id, sees, hears: false }).collect();
+    let models = sorted(source, &list);
+    if models.is_empty() { return Err(Trouble::Refused("it has no models you can talk to".into())); }
     Ok(Server { name: accounts::name(source).into(), at, models })
 }
 
@@ -171,7 +189,19 @@ impl Known {
     /// The model that looks at a picture: the chosen one if it can, or else one on this PC.
     pub fn eyes(&self, w: &Wish) -> Option<Pick<'_>> {
         let chosen = self.choose(w).filter(|(s, m)| s.models.iter().any(|x| x.id == *m && x.sees != Some(false)));
-        chosen.or_else(|| self.on_this_pc().find(|(_, m)| m.sees == Some(true)).map(|(s, m)| (s, m.id.as_str())))
+        // Another model of the same account comes next: it's already the one you wanted to ask.
+        let same = || self.account.iter().filter(|_| w.online()).flat_map(|s| s.models.iter().map(move |m| (s, m))).find(|(_, m)| m.sees == Some(true));
+        chosen.or_else(|| same().or_else(|| self.on_this_pc().find(|(_, m)| m.sees == Some(true))).map(|(s, m)| (s, m.id.as_str())))
+    }
+
+    /// Who to ask, and who else could if that doesn't work. A model you picked yourself is never swapped for another one.
+    fn line_up(&self, w: &Wish, picture: bool) -> Vec<(Server, String)> {
+        let Some((server, model)) = (if picture { self.eyes(w) } else { self.choose(w) }) else { return Vec::new() };
+        let mut line = vec![(server.clone(), model.to_string())];
+        if server.at.online() && model != w.model {
+            line.extend(server.models.iter().filter(|m| m.id != model && (!picture || m.sees != Some(false))).take(SPARES).map(|m| (server.clone(), m.id.clone())));
+        }
+        line
     }
 
     /// The model that turns speech into text. Always one on this PC if there is one.
@@ -349,12 +379,49 @@ fn persona(name: &str, called: &str, style: &str, model: &str, looking: bool) ->
         If asked what you run on, it's the model {model}. {eyes} {who}")
 }
 
-fn error_text(body: &[u8]) -> String {
+/// The error in its own words, and the short code that goes with it.
+fn error_parts(body: &[u8]) -> (Option<String>, String) {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let v = v.get(0).unwrap_or(&v);      // Google wraps its errors in a list
-    let text = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).or_else(|| v["message"].as_str()).unwrap_or("it didn't say why");
-    text.chars().filter(|c| !c.is_control()).take(120).collect()
+    let e = &v["error"];
+    let text = e["message"].as_str().or_else(|| e.as_str()).or_else(|| v["message"].as_str());
+    let code = [&e["code"], &e["type"], &e["status"]].iter().filter_map(|c| c.as_str()).collect::<Vec<_>>().join(" ");
+    (text.map(|t| t.chars().filter(|c| !c.is_control()).take(160).collect()), code)
 }
+
+fn error_text(body: &[u8]) -> String { error_parts(body).0.unwrap_or_else(|| "it didn't say why".into()) }
+
+/// What an error from a model really means, so the right thing can be done about it.
+fn trouble(r: &Response) -> Trouble {
+    let (text, code) = error_parts(&r.body);
+    let why = text.clone().unwrap_or_else(|| format!("it only said \"error {}\"", r.status));
+    let (low, code) = (why.to_lowercase(), code.to_lowercase());
+    let has = |list: &[&str]| list.iter().any(|w| low.contains(w) || code.contains(w));
+    let about_model = low.contains("model") || code.contains("model");
+    match r.status {
+        401 => Trouble::BadKey,
+        400 | 403 if (low.contains("api key") || code.contains("api_key")) && has(&["not valid", "invalid", "incorrect", "expired"]) => Trouble::BadKey,
+        402 => Trouble::Limit,
+        429 if has(&["insufficient_quota", "billing", "credit"]) => Trouble::Limit,
+        429 => Trouble::Busy(r.wait.or_else(|| pause_in(&r.body))),
+        498 | 500 | 502..=504 | 529 => Trouble::Busy(r.wait),
+        413 => Trouble::Gone("that was too much for it at once".into()),
+        404 => Trouble::Gone(why),
+        400 | 403 | 410 | 422 if about_model && has(&["decommissioned", "deprecated", "does not exist", "not exist", "not found", "no longer", "not supported", "does not support", "not have access", "not active", "terms", "blocked", "not a chat"])
+            && !has(&["reasoning_effort", "max_completion_tokens", "max_tokens", "unsupported_parameter"]) => Trouble::Gone(why),
+        _ => Trouble::Refused(why),
+    }
+}
+
+/// Google writes the seconds to wait inside the error: "retryDelay": "23s".
+fn pause_in(body: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(body);
+    let after = text.split("\"retryDelay\"").nth(1)?;
+    after.trim_start_matches([' ', ':', '"']).split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Small models sometimes repeat one word forever, until the app stops them. The next try usually goes fine.
+fn ran_in_circles(t: &Trouble) -> bool { matches!(t, Trouble::Refused(why) if why.contains("repeat limit")) }
 
 struct Ask<'a> { system: String, history: &'a [Message], text: String, picture: Option<&'a Picture> }
 
@@ -368,7 +435,7 @@ fn body_for(dialect: Dialect, model: &str, q: &Ask) -> Value {
             None => json!(q.text),
         };
         messages.push(json!({"role": "user", "content": content}));
-        return json!({"model": model, "system": q.system, "messages": messages, "max_tokens": ONLINE_TOKENS});
+        return json!({"model": model, "system": q.system, "messages": messages, "max_tokens": ROOMY_TOKENS});
     }
     let content = match q.picture {
         Some(p) => json!([{"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", base64(&p.jpeg))}}, {"type": "text", "text": q.text}]),
@@ -381,7 +448,7 @@ fn body_for(dialect: Dialect, model: &str, q: &Ask) -> Value {
 
 /// Extra options, from the most fitting to none at all. Models refuse the ones they don't know, so then the next is tried.
 /// Small talk needs no long thinking, but some models can't turn it off.
-fn extras(at: &Place, model: &str) -> Vec<Value> {
+fn extras(at: &Place, model: &str, most: u32) -> Vec<Value> {
     match at {
         Place::Here(_) => [json!({"reasoning_effort": "none"}), json!({"reasoning_effort": "low"}), json!({})].into_iter()
             .map(|mut e| { e["max_tokens"] = json!(MAX_TOKENS); e["temperature"] = json!(0.5); e }).collect(),
@@ -390,7 +457,7 @@ fn extras(at: &Place, model: &str) -> Vec<Value> {
             if model.contains("haiku") { all.remove(0); }
             all
         }
-        Place::Away(_) => vec![json!({"max_completion_tokens": ONLINE_TOKENS, "reasoning_effort": "low"}), json!({"max_completion_tokens": ONLINE_TOKENS}), json!({"max_tokens": ONLINE_TOKENS}), json!({})],
+        Place::Away(_) => vec![json!({"max_completion_tokens": most, "reasoning_effort": "low"}), json!({"max_completion_tokens": most}), json!({"max_tokens": most}), json!({})],
     }
 }
 
@@ -402,27 +469,51 @@ fn ask_model(at: &Place, key: Option<&Key>, model: &str, q: &Ask, stop: &AtomicB
     let base = body_for(dialect, model, q);
     let (path, limit) = (if dialect == Dialect::Claude { "/messages" } else { "/chat/completions" }, if at.online() { ONLINE_FOR } else { ANSWER_FOR });
     let me = format!("{at:?} {model}");
-    let start = WORKED.lock().ok().and_then(|w| w.as_ref().and_then(|w| w.get(&me).copied())).unwrap_or(0);
-    let mut r = Response { status: 0, body: Vec::new() };
-    for (i, extra) in extras(at, model).into_iter().enumerate().skip(start) {
-        let mut body = base.clone();
-        if let (Some(b), Value::Object(e)) = (body.as_object_mut(), extra) { b.extend(e); }
-        r = at.send(path, Body::Json(&body.to_string()), key, limit, stop)?;
-        if !matches!(r.status, 400 | 422) {
-            if r.status == 200 && i != start { if let Ok(mut w) = WORKED.lock() { w.get_or_insert_with(HashMap::new).insert(me, i); } }
-            break;
+    let mut most = ONLINE_TOKENS;
+    loop {
+        let start = WORKED.lock().ok().and_then(|w| w.as_ref().and_then(|w| w.get(&me).copied())).unwrap_or(0);
+        let mut r = Response::default();
+        for (i, extra) in extras(at, model, most).into_iter().enumerate().skip(start) {
+            let mut body = base.clone();
+            if let (Some(b), Value::Object(e)) = (body.as_object_mut(), extra) { b.extend(e); }
+            r = at.send(path, Body::Json(&body.to_string()), key, limit, stop)?;
+            if !matches!(r.status, 400 | 422) || !matches!(trouble(&r), Trouble::Refused(_)) {
+                if r.status == 200 && i != start { if let Ok(mut w) = WORKED.lock() { w.get_or_insert_with(HashMap::new).insert(me.clone(), i); } }
+                break;
+            }
         }
+        if r.status != 200 { return Err(if at.online() { trouble(&r) } else { Trouble::Refused(error_text(&r.body)) }); }
+        let v: Value = serde_json::from_slice(&r.body).map_err(|_| Trouble::Refused("it sent something unreadable".into()))?;
+        if dialect == Dialect::Claude {
+            if v["stop_reason"] == "refusal" { return Err(Trouble::Refused("the model declined to answer that".into())); }
+            let parts = v["content"].as_array().ok_or_else(|| Trouble::Refused(error_text(&r.body)))?;
+            return Ok(parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect());
+        }
+        let said = &v["choices"][0]["message"];
+        if let Some(no) = said["refusal"].as_str() { return Ok(no.into()); }
+        let text = said["content"].as_str();
+        // It thought for so long that there was no room left to say anything.
+        if at.online() && most < ROOMY_TOKENS && text.map_or(true, |t| t.trim().is_empty()) && v["choices"][0]["finish_reason"] == "length" { most = ROOMY_TOKENS; continue; }
+        return text.map(String::from).ok_or_else(|| Trouble::Refused(error_text(&r.body)));
     }
-    if r.status != 200 { return Err(Trouble::Refused(error_text(&r.body))); }
-    let v: Value = serde_json::from_slice(&r.body).map_err(|_| Trouble::Refused("it sent something unreadable".into()))?;
-    if dialect == Dialect::Claude {
-        if v["stop_reason"] == "refusal" { return Err(Trouble::Refused("the model declined to answer that".into())); }
-        let parts = v["content"].as_array().ok_or_else(|| Trouble::Refused(error_text(&r.body)))?;
-        return Ok(parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect());
+}
+
+/// Waits a moment, unless the question is cancelled.
+fn nap(time: Duration, stop: &AtomicBool) -> Result<(), Trouble> {
+    let began = Instant::now();
+    while began.elapsed() < time {
+        if stop.load(Ordering::Relaxed) { return Err(Trouble::Cancelled); }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let said = &v["choices"][0]["message"];
-    if let Some(no) = said["refusal"].as_str() { return Ok(no.into()); }
-    said["content"].as_str().map(String::from).ok_or_else(|| Trouble::Refused(error_text(&r.body)))
+    Ok(())
+}
+
+/// Does it once more if the service only needs a short break.
+fn patiently<T>(stop: &AtomicBool, mut ask: impl FnMut() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    match ask() {
+        Err(Trouble::Busy(wait)) if wait.unwrap_or(1) <= PATIENCE => { nap(Duration::from_millis(wait.unwrap_or(1) as u64 * 1000 + 300), stop)?; ask() }
+        r => r,
+    }
 }
 
 /// One buddy who's going to answer.
@@ -431,11 +522,16 @@ pub struct Speaker { pub buddy: u32, pub name: String, pub called: String, pub h
 pub struct Question { pub who: Vec<Speaker>, pub crowd: usize, pub style: String, pub wish: Wish, pub text: String, pub order: Option<Trick>, pub picture: Option<Picture> }
 
 /// One buddy's answer. `last` is true when nobody else is going to say anything.
-pub struct Answer { pub buddy: u32, pub asked: String, pub looked: bool, pub result: Result<Reply, String>, pub last: bool }
+pub struct Answer { pub buddy: u32, pub asked: String, pub looked: bool, pub result: Result<Reply, String>, pub last: bool,
+    /// No model app is open, so nobody could be asked.
+    pub asleep: bool }
 
 pub enum News {
     Found(Vec<Server>),
     Account { source: String, address: String, result: Result<Server, String> },
+    /// This model of your account can't be used, so it's not worth asking again.
+    Gone { source: String, model: String },
+    Awake,
     Answer(u64, Answer),
     Heard(u64, Result<String, String>),
     Pull(u64, Pull),
@@ -455,11 +551,18 @@ fn explain(t: &Trouble, source: &str) -> String {
         Trouble::TooSlow if online => format!("{who} took too long to answer. Try again."),
         Trouble::TooSlow => "That took too long. A smaller model would be quicker.".into(),
         Trouble::BadKey => format!("{who} didn't accept your key. Check it in Studio, on the AI chat page."),
-        Trouble::Limit => format!("{who} says your account is out of credit or asked too much. Check your account there, or try again later."),
+        Trouble::Limit => format!("{who} says your account is out of credit. Check your account there."),
+        Trouble::Busy(Some(s)) => format!("{who} wants a break: your account may only ask so much at once. Try again in about {}.", span(*s)),
+        Trouble::Busy(None) => format!("{who} is very busy right now. Try again in a moment."),
+        Trouble::Gone(why) => format!("{who} can't use this model: {}. Pick another one in Studio, on the AI chat page.", why.trim_end_matches('.')),
         Trouble::Refused(why) if online => format!("{who} had a problem: {}.", why.trim_end_matches('.')),
         Trouble::Refused(why) => format!("The model app had a problem: {}.", why.trim_end_matches('.')),
         Trouble::Cancelled => String::new(),
     }
+}
+
+fn span(seconds: u32) -> String {
+    match seconds { 0..=1 => "a second".into(), 2..=90 => format!("{seconds} seconds"), 91..=5400 => format!("{} minutes", seconds.div_ceil(60)), _ => format!("{} hours", seconds.div_ceil(3600)) }
 }
 
 /// What this buddy is told when you talk to everyone, so they don't all say the same thing.
@@ -482,12 +585,13 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             known.account = Some(found);
         }
         if !q.wish.online() && known.local.is_empty() { return Err(Trouble::Unreachable); }
-        let picked = if q.picture.is_some() { known.eyes(&q.wish) } else { known.choose(&q.wish) };
-        let Some((server, model)) = picked else {
+        let line = known.line_up(&q.wish, q.picture.is_some());
+        let mut turn = 0;
+        if line.is_empty() {
             let name = known.local.first().map_or("It", |s| s.name.as_str());
             return Err(Trouble::Refused(if q.picture.is_some() { "this model can't look at pictures".into() } else { format!("{name} has no models yet. Download a small one in it first") }));
-        };
-        let key = if let Place::Away(s) = &server.at { accounts::load(&q.wish.source, &s.host) } else { None };
+        }
+        let key = if let Place::Away(s) = &line[0].0.at { accounts::load(&q.wish.source, &s.host) } else { None };
         let mut again = false;
         for (i, who) in q.who.iter().enumerate().skip(said.len()) {
             let mut text = q.text.clone();
@@ -495,10 +599,24 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
             // Small models like to say they can't, while the buddy is already doing it.
             if q.order.is_some() { text += "\n\n(You're already doing it right now, on the desktop. Just add a few cheerful words to go with it.)"; }
             else if q.crowd > 1 { text += &group_note(q.crowd, &said); }
-            let ask = Ask { system: persona(&who.name, &who.called, &q.style, model, q.picture.is_some()), history: &who.history, text, picture: q.picture.as_ref() };
-            let mut raw = ask_model(&server.at, key.as_ref(), model, &ask, stop);
-            // Even good models send an empty message now and then.
-            if raw.as_ref().is_ok_and(|r| read_reply(r, &who.name) == Reply::default()) { raw = ask_model(&server.at, key.as_ref(), model, &ask, stop); }
+            let mut first = None;       // the first problem says the most
+            let raw = loop {
+                let (server, model) = &line[turn];
+                let ask = Ask { system: persona(&who.name, &who.called, &q.style, model, q.picture.is_some()), history: &who.history, text: text.clone(), picture: q.picture.as_ref() };
+                let mut raw = patiently(stop, || ask_model(&server.at, key.as_ref(), model, &ask, stop));
+                // Even good models send an empty message now and then, or get stuck on a word.
+                let nothing = match &raw { Ok(r) => read_reply(r, &who.name) == Reply::default(), Err(e) => ran_in_circles(e) };
+                if nothing { raw = ask_model(&server.at, key.as_ref(), model, &ask, stop); }
+                if let Err(Trouble::Gone(_)) = &raw {
+                    if *model != q.wish.model { let _ = tell.send(News::Gone { source: q.wish.source.clone(), model: model.clone() }); }
+                }
+                match raw {
+                    Err(e @ (Trouble::Gone(_) | Trouble::Busy(_))) if turn + 1 < line.len() => { first.get_or_insert(e); turn += 1; }
+                    Err(e @ (Trouble::Gone(_) | Trouble::Busy(_))) => break Err(first.take().unwrap_or(e)),
+                    Err(e) if ran_in_circles(&e) => break Err(Trouble::Refused("it got stuck repeating itself. Ask it another way".into())),
+                    r => break r,
+                }
+            };
             let raw = match raw {
                 Err(Trouble::Unreachable) if !fresh && !q.wish.online() => { again = true; break; }      // the app was closed or restarted since we looked
                 Err(e) if said.is_empty() => return Err(e),
@@ -520,25 +638,44 @@ fn answer(q: &Question, mut known: Known, tell: &Sender<News>, stop: &AtomicBool
     Err(Trouble::Unreachable)
 }
 
-/// Turns speech into text. Models that hear nothing useful like to describe the silence, so that's dropped.
+/// Turns speech into text. Unclear sounds can make a model repeat one word forever. That gets one more try with a bit of
+/// variation, and after that it counts as not having heard anything.
 fn transcribe(at: &Place, key: Option<&Key>, model: &str, samples: &[i16], stop: &AtomicBool) -> Result<String, Trouble> {
+    for heat in ["0", "0.4"] {
+        match patiently(stop, || transcribe_once(at, key, model, samples, heat, stop)) {
+            Err(t) if ran_in_circles(&t) => {}
+            r => return r,
+        }
+    }
+    Ok(String::new())
+}
+
+fn transcribe_once(at: &Place, key: Option<&Key>, model: &str, samples: &[i16], heat: &str, stop: &AtomicBool) -> Result<String, Trouble> {
     const EDGE: &str = "deskling-7f3a9c51e2b84d06";
     let mut form = Vec::new();
-    for (name, value) in [("model", model), ("response_format", "json"), ("temperature", "0")] { form.extend_from_slice(format!("--{EDGE}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes()); }
+    for (name, value) in [("model", model), ("response_format", "json"), ("temperature", heat)] { form.extend_from_slice(format!("--{EDGE}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes()); }
     form.extend_from_slice(format!("--{EDGE}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     form.extend_from_slice(&ear::wav(samples));
     form.extend_from_slice(format!("\r\n--{EDGE}--\r\n").as_bytes());
     let r = at.send("/audio/transcriptions", Body::Form { edge: EDGE, bytes: &form }, key, if at.online() { ONLINE_FOR } else { ANSWER_FOR }, stop)?;
-    if r.status != 200 { return Err(Trouble::Refused(error_text(&r.body))); }
+    if r.status != 200 { return Err(if at.online() { trouble(&r) } else { Trouble::Refused(error_text(&r.body)) }); }
     let v: Value = serde_json::from_slice(&r.body).map_err(|_| Trouble::Refused("it sent something unreadable".into()))?;
     Ok(clean_speech(v["text"].as_str().unwrap_or("")))
 }
 
+/// The same few words over and over: the model lost its way, nobody talks like that.
+fn stuck(text: &str) -> bool {
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    let different = words.iter().collect::<std::collections::HashSet<_>>().len();
+    words.len() >= 8 && different * 4 <= words.len()
+}
+
+/// Models that hear nothing useful like to describe the silence, so that's dropped.
 fn clean_speech(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim_matches('"').trim();
     let aside = [('(', ')'), ('[', ']'), ('*', '*'), ('<', '>')].iter().any(|(a, b)| text.starts_with(*a) && text.ends_with(*b));
-    if aside || !text.chars().any(char::is_alphanumeric) { String::new() } else { text.chars().take(crate::bar::MAX_MESSAGE).collect() }
+    if aside || stuck(text) || !text.chars().any(char::is_alphanumeric) { String::new() } else { text.chars().take(crate::bar::MAX_MESSAGE).collect() }
 }
 
 /// Downloads a model through Ollama, the same way its own app does.
@@ -574,6 +711,12 @@ pub struct Ai {
     /// The service being asked for its models right now.
     pub connecting: bool,
     pub account_problem: Option<String>,
+    /// Why the last question to your account went wrong. Gone again after the next good answer.
+    pub last_problem: Option<String>,
+    /// Ollama is on this PC, running or not.
+    pub installed: bool,
+    /// It's being opened right now.
+    pub waking: bool,
     /// The end of the saved key for each service that has one.
     pub tails: HashMap<String, String>,
     keys_read: bool,
@@ -587,12 +730,12 @@ pub struct Ai {
 }
 
 /// Something the app has to react to.
-pub enum Event { Answer(Answer), Heard(Result<String, String>), Pulled(bool) }
+pub enum Event { Answer(Answer), Heard(Result<String, String>), Pulled(bool), Awake(bool) }
 
 impl Ai {
     pub fn new() -> Self {
         let (tell, news) = channel();
-        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
+        Ai { tell, news, known: Known::default(), looking: false, looked: None, connecting: false, account_problem: None, last_problem: None, installed: false, waking: false, tails: HashMap::new(), keys_read: false, pulling: None, version: 0, ticket: 0, used: None, stop: None, hearing: None, stop_pull: None }
     }
 
     pub fn look(&mut self, w: &Wish) {
@@ -601,6 +744,30 @@ impl Ai {
         self.version += 1;
         let (tell, address) = (self.tell.clone(), w.local_address().to_string());
         std::thread::spawn(move || { let _ = tell.send(News::Found(look(&address))); });
+    }
+
+    /// Whether Ollama is installed, but not open.
+    pub fn can_wake(&self, w: &Wish) -> bool {
+        let there = w.local_address().trim().is_empty() || Endpoint::parse(w.local_address()).is_some_and(|e| e.port == KNOWN[0].0);
+        self.installed && !self.known.has_ollama() && there
+    }
+
+    /// Opens Ollama and waits until it answers.
+    pub fn wake(&mut self, w: &Wish) {
+        if self.waking { return; }
+        self.waking = true;
+        self.version += 1;
+        let (tell, address) = (self.tell.clone(), w.local_address().to_string());
+        std::thread::spawn(move || {
+            let (began, opened) = (Instant::now(), ollama::open());
+            let found = loop {
+                let found = look(&address);
+                if !opened || found.iter().any(|s| s.name == KNOWN[0].1) || began.elapsed() > WAKE_FOR { break found; }
+                std::thread::sleep(Duration::from_millis(500));
+            };
+            let _ = tell.send(News::Found(found));
+            let _ = tell.send(News::Awake);
+        });
     }
 
     /// Which services have a saved key. Only the end of each key is kept here, to show it.
@@ -631,6 +798,7 @@ impl Ai {
     pub fn disconnect(&mut self) {
         self.known.account = None;
         self.account_problem = None;
+        self.last_problem = None;
         self.connecting = false;
         self.version += 1;
     }
@@ -658,15 +826,16 @@ impl Ai {
             let looked = q.picture.is_some();
             let result = answer(&q, known, &tell, &stop, |who, reply, last| {
                 ended |= last;
-                let _ = tell.send(News::Answer(ticket, Answer { buddy: who.buddy, asked: q.text.clone(), looked, result: Ok(reply), last }));
+                let _ = tell.send(News::Answer(ticket, Answer { buddy: who.buddy, asked: q.text.clone(), looked, result: Ok(reply), last, asleep: false }));
             });
+            let asleep = result == Err(Trouble::Unreachable) && !q.wish.online();
             let result = match result {
                 Err(Trouble::Cancelled) => return,
                 Ok(()) if ended => return,
                 Ok(()) => Ok(Reply::default()),      // the others had nothing to add
                 Err(e) => Err(explain(&e, &q.wish.source)),
             };
-            let _ = tell.send(News::Answer(ticket, Answer { buddy: q.who.first().map_or(0, |w| w.buddy), asked: q.text, looked, result, last: true }));
+            let _ = tell.send(News::Answer(ticket, Answer { buddy: q.who.first().map_or(0, |w| w.buddy), asked: q.text, looked, result, last: true, asleep }));
         });
     }
 
@@ -758,6 +927,7 @@ impl Ai {
                 News::Found(servers) => {
                     self.looking = false;
                     self.looked = Some(Instant::now());
+                    self.installed = servers.iter().any(|s| s.name == KNOWN[0].1) || ollama::installed().is_some();
                     self.known.local = servers;
                     self.version += 1;
                 }
@@ -769,8 +939,19 @@ impl Ai {
                         Err(e) => { self.known.account = None; self.account_problem = Some(e); }
                     }
                 }
+                News::Gone { source, model } if source == w.source => {
+                    if let Some(s) = self.known.account.as_mut().filter(|s| s.models.len() > 1) { s.models.retain(|m| m.id != model); }
+                    self.version += 1;
+                }
+                News::Awake => {
+                    self.waking = false;
+                    self.version += 1;
+                    return Some(Event::Awake(self.known.has_ollama()));
+                }
                 News::Answer(ticket, a) if self.stop.is_some() && ticket == self.ticket => {
                     if a.last { self.stop = None; }
+                    let problem = a.result.as_ref().err().filter(|_| w.online()).cloned();
+                    if problem != self.last_problem { self.last_problem = problem; self.version += 1; }
                     return Some(Event::Answer(a));
                 }
                 News::Heard(ticket, r) if self.hearing.as_ref().is_some_and(|h| h.0 == ticket) => {
@@ -1064,11 +1245,11 @@ mod tests {
         assert_eq!(v["messages"][2]["content"][0]["source"], json!({"type": "base64", "media_type": "image/jpeg", "data": "Zm9v"}));
         assert!(v["temperature"].is_null() && v["thinking"].is_null());
         let at = Place::Away(accounts::site("claude", "").unwrap());
-        assert_eq!(extras(&at, "claude-opus-5-6")[0], json!({"output_config": {"effort": "low"}, "fallbacks": "default"}));
-        assert!(extras(&at, "claude-haiku-5-5")[0]["fallbacks"].is_null());
+        assert_eq!(extras(&at, "claude-opus-5-6", 9)[0], json!({"output_config": {"effort": "low"}, "fallbacks": "default"}));
+        assert!(extras(&at, "claude-haiku-5-5", 9)[0]["fallbacks"].is_null());
         // Every way of asking ends with one that has no extras a model could refuse.
-        assert_eq!(extras(&at, "x").last(), Some(&json!({})));
-        assert_eq!(extras(&Place::Away(accounts::site("openai", "").unwrap()), "x").last(), Some(&json!({})));
+        assert_eq!(extras(&at, "x", 9).last(), Some(&json!({})));
+        assert_eq!(extras(&Place::Away(accounts::site("openai", "").unwrap()), "x", 9).last(), Some(&json!({})));
     }
 
     #[test]
@@ -1078,6 +1259,81 @@ mod tests {
         assert_eq!(rx.recv().unwrap().0, "POST /v1/audio/transcriptions HTTP/1.1");
         for nothing in ["", " ... ", "[silence]", "(wind blowing)", "*coughs*", "♪"] { assert_eq!(clean_speech(nothing), "", "{nothing}"); }
         assert_eq!(clean_speech("dance (please)"), "dance (please)");
+    }
+
+    fn bad(status: u16, body: &str) -> Vec<u8> { format!("HTTP/1.1 {status} No\r\nRetry-After: 0.4\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes() }
+
+    #[test]
+    fn a_model_that_goes_in_circles_heard_nothing() {
+        let circles = || bad(500, r#"{"error":{"message":"prediction aborted, token repeat limit reached"}}"#);
+        let hear = |replies| { let (at, _rx) = pretend(replies); transcribe(&local(&at), None, "gemma", &[1, 2, 3], &AtomicBool::new(false)) };
+        assert_eq!(hear(vec![circles(), ok(r#"{"text": "come here"}"#)]), Ok("come here".into()), "one more try often works");
+        assert_eq!(hear(vec![circles(), circles()]), Ok(String::new()));
+        assert!(hear(vec![bad(500, r#"{"error":"out of memory"}"#)]).is_err(), "a real problem still shows");
+        assert_eq!(clean_speech(&"you ".repeat(40)), "");
+        assert_eq!(clean_speech("no no no, not there, over here please"), "no no no, not there, over here please");
+        // The same for an answer.
+        let (at, _rx) = pretend(vec![circles(), ok(&said("Hi!"))]);
+        assert_eq!(answers(&question("hey"), known(&at, vec![model("m")])).1[0].1.text, "Hi!");
+        let (at, _rx) = pretend(vec![circles(), circles()]);
+        assert!(matches!(answers(&question("hey"), known(&at, vec![model("m")])).0, Err(Trouble::Refused(why)) if why.contains("stuck")));
+    }
+
+    #[test]
+    fn errors_are_understood() {
+        let t = |status, body: &str| trouble(&Response { status, body: body.into(), wait: None });
+        assert_eq!(t(401, ""), Trouble::BadKey);
+        assert_eq!(t(400, r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#), Trouble::BadKey);
+        assert_eq!(t(429, r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","code":"insufficient_quota"}}"#), Trouble::Limit);
+        assert_eq!(t(429, r#"{"error":{"message":"slow down","details":[{"retryDelay": "23s"}]}}"#), Trouble::Busy(Some(23)));
+        assert_eq!(t(503, "<html>"), Trouble::Busy(None));
+        for gone in [r#"{"error":{"message":"The model `llama-3.3-70b-versatile` has been decommissioned and is no longer supported.","code":"model_decommissioned"}}"#,
+                     r#"{"error":{"message":"The model `x` does not exist or you do not have access to it.","code":"model_not_found"}}"#] {
+            assert!(matches!(t(400, gone), Trouble::Gone(_)) && matches!(t(404, gone), Trouble::Gone(_)));
+        }
+        assert!(matches!(t(400, r#"{"error":{"message":"`reasoning_effort` is not supported with this model"}}"#), Trouble::Refused(_)), "asked again without it");
+        assert_eq!(t(403, "nope"), Trouble::Refused("it only said \"error 403\"".into()), "a 403 isn't always about the key");
+        assert!(explain(&Trouble::Busy(Some(23)), "groq").contains("about 23 seconds") && explain(&Trouble::Busy(Some(400)), "groq").contains("7 minutes"));
+    }
+
+    #[test]
+    fn working_groq_models_come_first() {
+        let list = json!({"data": (["meta-llama/llama-4-scout-17b-16e-instruct", "whisper-large-v3-turbo", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b"].map(|id| json!({"id": id})))});
+        let got = sorted("groq", &list);
+        assert_eq!(got.iter().take(3).map(|m| m.id.as_str()).collect::<Vec<_>>(), ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]);
+        assert!(!got.iter().any(|m| m.id.contains("whisper") || m.id.contains("safeguard")));
+        let k = Known { local: Vec::new(), account: Some(Server { name: "Groq".into(), at: local(&Endpoint::local(1)), models: got }) };
+        let w = Wish { source: "groq".into(), ..Wish::default() };
+        assert_eq!((k.choose(&w).unwrap().1, k.eyes(&w).unwrap().1), ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"), "and pictures go to the one that can see");
+    }
+
+    /// A pretend online service. Nothing leaves this PC.
+    fn service(replies: Vec<Vec<u8>>, models: &[&str]) -> (Known, Receiver<(String, Value)>) {
+        let (at, rx) = pretend(replies);
+        let site = net::Site { host: "127.0.0.1".into(), port: at.port, base: "/v1".into(), secure: false, dialect: Dialect::OpenAi };
+        (Known { local: Vec::new(), account: Some(Server { name: "Groq".into(), at: Place::Away(site), models: models.iter().map(|m| model(m)).collect() }) }, rx)
+    }
+
+    #[test]
+    fn a_retired_model_is_skipped_unless_you_picked_it() {
+        let gone = || bad(404, r#"{"error":{"message":"The model `old` does not exist","code":"model_not_found"}}"#);
+        let mine = |m: &str| Question { wish: Wish { source: "test".into(), model: m.into(), ..Wish::default() }, ..question("hi") };
+        let (k, rx) = service(vec![gone(), ok(&said("Hello!"))], &["old", "new"]);
+        let (r, got) = answers(&mine(""), k);
+        assert_eq!((r, got[0].1.text.as_str()), (Ok(()), "Hello!"));
+        assert_eq!(rx.iter().take(2).map(|r| r.1["model"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["old", "new"]);
+        let (k, _rx) = service(vec![gone()], &["old", "new"]);
+        assert!(matches!(answers(&mine("old"), k).0, Err(Trouble::Gone(_))), "nobody pays for a model they didn't choose");
+    }
+
+    #[test]
+    fn a_short_break_is_waited_out_and_a_long_thinker_gets_more_room() {
+        let w = Wish { source: "test".into(), ..Wish::default() };
+        let empty = r#"{"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}"#;
+        let (k, rx) = service(vec![bad(429, r#"{"error":{"message":"Rate limit reached"}}"#), ok(empty), ok(&said("Done thinking."))], &["m"]);
+        let (r, got) = answers(&Question { wish: w, ..question("hi") }, k);
+        assert_eq!((r, got[0].1.text.as_str()), (Ok(()), "Done thinking."));
+        assert_eq!(rx.iter().take(3).map(|r| r.1["max_completion_tokens"].as_u64().unwrap()).collect::<Vec<_>>(), [1000, 1000, 4000]);
     }
 
     #[test]

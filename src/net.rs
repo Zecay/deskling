@@ -25,14 +25,19 @@ pub enum Trouble {
     TooSlow,
     /// The key is wrong, or isn't allowed to do this.
     BadKey,
-    /// The account is out of credit, or too much was asked at once.
+    /// The account is out of credit.
     Limit,
+    /// Too much at once, or it's overloaded. Sometimes it says how many seconds to wait.
+    Busy(Option<u32>),
+    /// This model can't be used, for example because it was retired. Another one may work fine.
+    Gone(String),
     /// It answered, but with an error or something unreadable.
     Refused(String),
 }
 
-#[derive(Debug)]
-pub struct Response { pub status: u16, pub body: Vec<u8> }
+/// `wait` is how many seconds it asks to leave it alone for.
+#[derive(Debug, Default)]
+pub struct Response { pub status: u16, pub body: Vec<u8>, pub wait: Option<u32> }
 
 pub enum Body<'a> { None, Json(&'a str), Form { edge: &'a str, bytes: &'a [u8] } }
 
@@ -162,15 +167,15 @@ fn complete(raw: &[u8], closed: bool) -> Option<Result<Response, Trouble>> {
     }
     if chunked {
         return match unchunk(body) {
-            Some(Ok(body)) => Some(Ok(Response { status, body })),
+            Some(Ok(body)) => Some(Ok(Response { status, body, wait: None })),
             Some(Err(())) => Some(Err(odd())),
             None => closed.then(|| Err(odd())),
         };
     }
     match length {
-        Some(n) if body.len() >= n => Some(Ok(Response { status, body: body[..n].to_vec() })),
+        Some(n) if body.len() >= n => Some(Ok(Response { status, body: body[..n].to_vec(), wait: None })),
         Some(_) => closed.then(|| Err(odd())),
-        None => closed.then(|| Ok(Response { status, body: body.to_vec() })),
+        None => closed.then(|| Ok(Response { status, body: body.to_vec(), wait: None })),
     }
 }
 
@@ -268,11 +273,14 @@ unsafe fn request(site: &Site, path: &str, verb: &str, headers: &str, bytes: &[u
     WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(problem)?;
     let (mut status, mut size) = (0u32, 4u32);
     WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut status as *mut u32).cast()), &mut size, std::ptr::null_mut()).map_err(problem)?;
+    let (mut text, mut bytes) = ([0u16; 16], 32u32);
+    let wait = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_RETRY_AFTER, PCWSTR::null(), Some(text.as_mut_ptr().cast()), &mut bytes, std::ptr::null_mut()).ok()
+        .and_then(|()| String::from_utf16_lossy(&text[..(bytes as usize / 2).min(16)]).trim().parse::<f32>().ok()).filter(|s| s.is_finite() && *s >= 0.0).map(|s| s.ceil() as u32);
     let (mut body, mut part) = (Vec::new(), vec![0u8; 32 * 1024]);
     loop {
         let mut got = 0u32;
         WinHttpReadData(req.0, part.as_mut_ptr().cast(), part.len() as u32, &mut got).map_err(problem)?;
-        if got == 0 { return Ok(Response { status: status as u16, body }); }
+        if got == 0 { return Ok(Response { status: status as u16, body, wait }); }
         body.extend_from_slice(&part[..got as usize]);
         if body.len() > MAX_RESPONSE { return Err(Trouble::Refused("its answer was far too long".into())); }
     }
@@ -293,12 +301,8 @@ fn away(site: &Site, path: &str, body: Body, key: Option<&Key>, limit: Duration,
             Err(RecvTimeoutError::Disconnected) => return Err(Trouble::Unreachable),
         }
     };
-    match r.status {
-        401 | 403 => Err(Trouble::BadKey),
-        402 | 429 => Err(Trouble::Limit),
-        300..=399 => Err(Trouble::Refused("it pointed to another address, which isn't followed".into())),
-        _ => Ok(r),
-    }
+    if (300..400).contains(&r.status) { return Err(Trouble::Refused("it pointed to another address, which isn't followed".into())); }
+    Ok(r)
 }
 
 // ---- pictures travel as text -------------------------------------------------------------------

@@ -429,14 +429,24 @@ impl Brain {
         moved
     }
 
+    /// However he was pushed, carried or thrown, no part of him ends up on a closed monitor or past the edge of the desktop.
+    pub fn stay_inside(&mut self, w: &World) {
+        if !self.started || self.mode == Mode::Pen { return; }
+        let (l, _, r, _) = w.room(self.x, self.y);
+        self.x = clamp(self.x, l + HALF_W * self.unit, r - HALF_W * self.unit);
+    }
+
     /// Ease him sideways out of another buddy. Held and drawing buddies stay put.
     pub fn nudge(&mut self, dx: f64, w: &World) -> f64 {
         match self.mode {
             Mode::Held | Mode::Pen => 0.0,
             Mode::Hop => {
+                let (l, _, r, _) = w.room(self.x, self.y);
+                let (lo, hi) = (l + HALF_W * self.unit, r - HALF_W * self.unit);
                 let Some(hop) = self.hop.as_mut() else { return 0.0 };
                 let landing = clamp(hop.x1 + dx, hop.target.x1, hop.target.x2);
-                let step = landing - hop.x1;
+                // His whole path moves along, and no part of it may end up past the edge of the screen.
+                let step = if dx > 0.0 { (landing - hop.x1).min((hi - hop.x0.max(hop.x1)).max(0.0)) } else { (landing - hop.x1).max((lo - hop.x0.min(hop.x1)).min(0.0)) };
                 if step * dx <= 0.0 { return 0.0; }
                 hop.x0 += step;
                 hop.x1 += step;
@@ -590,7 +600,7 @@ impl Brain {
     pub fn hold(&mut self, cx: f64, cy: f64, w: &World) {
         if self.mode != Mode::Held { return; }
         let (l, t, r, b) = w.room(cx, cy);
-        self.x = clamp(cx + self.grip.0, l, r);
+        self.x = clamp(cx + self.grip.0, l + HALF_W * self.unit, r - HALF_W * self.unit);
         self.y = clamp(cy + self.grip.1, t + HEIGHT * self.unit, b);
         self.samples.push((self.now, self.x, self.y));
         let now = self.now;
